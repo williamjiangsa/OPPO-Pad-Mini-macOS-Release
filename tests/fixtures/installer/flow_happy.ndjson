@@ -1,0 +1,33 @@
+{"send":{"type":"hello","proto":1,"installer_version":"0.1.0"}}
+{"expect":{"type":"wifi_scan"}}
+{"send":{"type":"wifi_scan_result","networks":[{"ssid":"LabNet","rssi":-42,"sec":"psk"}]}}
+{"expect":{"type":"wifi_join","ssid":"LabNet"}}
+{"expect":{"type":"start","config":{"data_gib":86,"payload_source":"github"}}}
+{"send":{"type":"step_list","steps":[{"id":"check","title":"Check device","status":"pending"},{"id":"probe","title":"Probe storage","status":"pending"},{"id":"gpt","title":"Partition","status":"pending"},{"id":"esp","title":"Format ESP","status":"pending"},{"id":"shngroot","title":"Write SHNGROOT","status":"pending"},{"id":"firmware","title":"Extract firmware","status":"pending"},{"id":"payload","title":"Install payload","status":"pending"},{"id":"selfimage","title":"Resident installer","status":"pending"},{"id":"boot","title":"Reboot","status":"pending"}]}}
+{"send":{"type":"step_status","step":"check","status":"running"}}
+{"send":{"type":"progress","step":"check","stage":"probe","message":"Checking device","fraction":0.05}}
+{"send":{"type":"step_status","step":"check","status":"done"}}
+{"send":{"type":"step_status","step":"probe","status":"running"}}
+{"send":{"type":"progress","step":"probe","stage":"f2fs","message":"Probe free space","fraction":0.12}}
+{"send":{"type":"step_status","step":"probe","status":"done"}}
+{"send":{"type":"step_status","step":"gpt","status":"running"}}
+{"send":{"type":"progress","step":"gpt","stage":"write","message":"Writing GPT","fraction":0.22}}
+{"send":{"type":"step_status","step":"gpt","status":"done"}}
+{"send":{"type":"step_status","step":"esp","status":"running"}}
+{"send":{"type":"progress","step":"esp","stage":"mkfs","message":"Formatting unixnu_esp","fraction":0.30}}
+{"send":{"type":"step_status","step":"esp","status":"done"}}
+{"send":{"type":"step_status","step":"shngroot","status":"running"}}
+{"send":{"type":"progress","step":"shngroot","stage":"cdn","message":"Streaming SHNGROOT","fraction":0.55,"bytesDone":1000,"bytesTotal":2000}}
+{"send":{"type":"step_status","step":"shngroot","status":"done"}}
+{"send":{"type":"step_status","step":"firmware","status":"running"}}
+{"send":{"type":"progress","step":"firmware","stage":"extract","message":"Copying vendor firmware","fraction":0.70}}
+{"send":{"type":"step_status","step":"firmware","status":"done"}}
+{"send":{"type":"step_status","step":"payload","status":"running"}}
+{"send":{"type":"progress","step":"payload","stage":"esp","message":"Unpacking boot.img","fraction":0.82}}
+{"send":{"type":"step_status","step":"payload","status":"done"}}
+{"send":{"type":"step_status","step":"selfimage","status":"running"}}
+{"send":{"type":"progress","step":"selfimage","stage":"write","message":"Seeding installer.img","fraction":0.92}}
+{"send":{"type":"step_status","step":"selfimage","status":"done"}}
+{"send":{"type":"step_status","step":"boot","status":"running"}}
+{"send":{"type":"progress","step":"boot","stage":"reboot","message":"Handing off to GBL","fraction":0.99}}
+{"send":{"type":"done","reboot_target":"macos"}}

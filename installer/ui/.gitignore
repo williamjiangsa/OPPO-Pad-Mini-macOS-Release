@@ -1,0 +1,6 @@
+# Third-party sources are fetched by Makefile (sha256-pinned), never committed.
+third_party/
+build/
+*.o
+*.a
+.DS_Store

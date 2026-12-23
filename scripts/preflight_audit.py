@@ -807,6 +807,36 @@ def gate_c_host_unit_test(
             _write_gate_c_cache(label, key, out)
         return label, "PASS", out, False
 
+    def _run_shell(label: str, script: Path, watched_files: list[Path], timeout: int = 180):
+        key = _compute_cache_key(label, [script, *watched_files], ["bash", str(script)])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "stdout.txt"
+            err_p = Path(td) / "stderr.txt"
+            with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
+                try:
+                    rc = subprocess.call(
+                        ["bash", str(script)],
+                        cwd=str(ROOT),
+                        stdout=out_f,
+                        stderr=err_f,
+                        start_new_session=True,
+                        timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    return label, "FAIL", f"Gate C ({label}): timed out after {timeout}s", False
+            stdout_txt = out_p.read_text(encoding="utf-8", errors="replace")
+            stderr_txt = err_p.read_text(encoding="utf-8", errors="replace")
+        if rc != 0:
+            return label, "FAIL", f"Gate C ({label}): failed (rc={rc}):\n{stdout_txt}\n{stderr_txt}", False
+        out = next((ln.strip() for ln in reversed(stdout_txt.splitlines()) if ln.strip().startswith("PASS:")), f"PASS: {label}")
+        if use_cache:
+            _write_gate_c_cache(label, key, out)
+        return label, "PASS", out, False
+
     jobs = []
     if run_portable:
         for label, src_path in cpp_suites:
@@ -872,6 +902,27 @@ def gate_c_host_unit_test(
             lambda: _run_swift(
                 "update_ui_state_swift_test",
                 [swift_ota, swift_update_ui, swift_update_ui_test],
+                frameworks=["Foundation", "CryptoKit"],
+            )
+        )
+
+    swift_fw_import = ROOT / "tools/tablet/OPDTouchControl/Onboarding/OPDOnboardingFirmwareImport.swift"
+    swift_fw_import_test = ROOT / "tests/onboarding_fw_import_swift_test.swift"
+    if run_macos and swift_onboard.is_file() and swift_fw_import.is_file() and swift_fw_import_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "onboarding_fw_import_swift_test",
+                [swift_onboard, swift_fw_import, swift_fw_import_test],
+                frameworks=["Foundation"],
+            )
+        )
+
+    swift_installer_upd_test = ROOT / "tests/installer_update_swift_test.swift"
+    if run_macos and swift_ota.is_file() and swift_installer_upd_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "installer_update_swift_test",
+                [swift_ota, swift_installer_upd_test],
                 frameworks=["Foundation", "CryptoKit"],
             )
         )
@@ -1024,6 +1075,127 @@ def gate_c_host_unit_test(
                 "test_build_shngroot",
                 shng_test,
                 [ROOT / "scripts/build_shngroot.py"],
+            )
+        )
+
+    installer_state_test = ROOT / "tests/test_installer_state.py"
+    if run_portable and installer_state_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_installer_state",
+                installer_state_test,
+                [
+                    ROOT / "installer/backend/state.py",
+                    ROOT / "installer/backend/stepcore.py",
+                    ROOT / "installer/proto/step_ids.py",
+                    ROOT / "installer/proto/messages.schema.json",
+                    ROOT / "installer/proto/state.schema.json",
+                ],
+            )
+        )
+
+    installer_steps_test = ROOT / "tests/test_installer_steps.py"
+    if run_portable and installer_steps_test.is_file():
+        steps_watched = [
+            ROOT / "scripts/build_shngroot.py",
+            ROOT / "scripts/prepare_esp_upgrade.py",
+            ROOT / "scripts/firmware_pins.py",
+            ROOT / "board/opd2515/configs/installer-prereqs.json",
+            *sorted((ROOT / "installer/backend").glob("*.py")),
+            *sorted((ROOT / "installer/backend/steps").glob("*.py")),
+        ]
+        jobs.append(
+            lambda w=steps_watched: _run_workspace_unittest(
+                "test_installer_steps",
+                installer_steps_test,
+                w,
+            )
+        )
+
+    installer_fetch_test = ROOT / "tests/test_installer_fetch.py"
+    if run_portable and installer_fetch_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_installer_fetch",
+                installer_fetch_test,
+                [ROOT / "installer/net/fetch.py", ROOT / "installer/net/__init__.py"],
+            )
+        )
+
+    installer_devflow_test = ROOT / "tests/test_installer_devflow.py"
+    if run_portable and installer_devflow_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_installer_devflow",
+                installer_devflow_test,
+                [
+                    ROOT / "installer/net/devflow.py",
+                    ROOT / "installer/net/ghartifacts.py",
+                    ROOT / "installer/net/__init__.py",
+                ],
+            )
+        )
+
+    installer_build_manifest_test = ROOT / "tests/test_installer_build_manifest.py"
+    if run_portable and installer_build_manifest_test.is_file():
+        build_watched = [
+            *sorted((ROOT / "installer/build").glob("*.py")),
+            *sorted((ROOT / "installer/pins").glob("*")),
+        ]
+        jobs.append(
+            lambda w=build_watched: _run_workspace_unittest(
+                "test_installer_build_manifest",
+                installer_build_manifest_test,
+                w,
+            )
+        )
+
+    installer_proto_test = ROOT / "tests/test_installer_proto.py"
+    if run_portable and installer_proto_test.is_file():
+        proto_watched = [ROOT / "installer/ui/src/proto.c"]
+        proto_dir = ROOT / "installer/proto"
+        if proto_dir.is_dir():
+            proto_watched.extend(sorted(p for p in proto_dir.rglob("*") if p.is_file()))
+        jobs.append(
+            lambda w=proto_watched: _run_workspace_unittest(
+                "test_installer_proto",
+                installer_proto_test,
+                w,
+            )
+        )
+
+    # build_ota_manifest.py signs via cryptography or OpenSSL 3 PKCS#8 — portable on Linux.
+    installer_manifest_test = ROOT / "tests/test_installer_manifest.py"
+    if run_portable and installer_manifest_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_installer_manifest",
+                installer_manifest_test,
+                [ROOT / "scripts/build_ota_manifest.py"],
+            )
+        )
+
+    ui_smoke = ROOT / "tests/ui_headless_smoke.sh"
+    if (
+        run_portable
+        and ui_smoke.is_file()
+        and shutil.which("make")
+        and shutil.which("cc")
+    ):
+        ui_src = ROOT / "installer/ui/src"
+        ui_watched = [
+            *sorted(ui_src.rglob("*.c")),
+            *sorted(ui_src.rglob("*.h")),
+            ROOT / "tests/mock_backend.py",
+            ROOT / "tests/fixtures/installer/flow_happy.ndjson",
+            ROOT / "tests/fixtures/installer/flow_wifi_fail.ndjson",
+        ]
+        jobs.append(
+            lambda w=ui_watched: _run_shell(
+                "installer_ui_headless",
+                ui_smoke,
+                w,
+                timeout=240,
             )
         )
 
