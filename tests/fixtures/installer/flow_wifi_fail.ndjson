@@ -1,0 +1,5 @@
+{"send":{"type":"hello","proto":1,"installer_version":"0.1.0"}}
+{"expect":{"type":"wifi_scan"}}
+{"send":{"type":"wifi_scan_result","networks":[{"ssid":"ClosedNet","rssi":-70,"sec":"psk"}]}}
+{"expect":{"type":"wifi_join","ssid":"ClosedNet"}}
+{"send":{"type":"fatal","code":"wifi_auth","message":"join failed: wrong PSK"}}
