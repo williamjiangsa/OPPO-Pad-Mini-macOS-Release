@@ -136,6 +136,147 @@ static inline uint64_t qtimerTicksToMs(uint64_t ticks) {
     return ticks / 19200ULL;
 }
 
+// ---------------------------------------------------------------------------
+// 5. SMEM subsystem sleep_stats (Linux qcom_stats.c / OPPO subsystem_sleep_stats.c)
+//
+// Item IDs are per-subsystem (NOT a single packed array). Layout is the Qualcomm
+// 32-byte packed record (LE):
+//   u32 version (or 4cc stat_type on MMIO rpmh-stats), u32 count,
+//   u64 last_entered_at, u64 last_exited_at, u64 accumulated   (arch-timer ticks)
+//
+// Lookup table is SM8xxx-generic from mainline qcom_stats.c + OPPO SM8550 vendor
+// names. SM8845P canoe occupancy is unverified until a live `lpm sleepstats`;
+// missing items print as present=0 (not fatal).
+// ---------------------------------------------------------------------------
+constexpr uint64_t kSmemPhys               = 0x81d00000ULL; // live.dts qcom,smem (2 MiB)
+constexpr uint32_t kSmemSize               = 0x200000u;
+constexpr uint32_t kSmemSleepStatsBytes    = 32u;
+constexpr uint16_t kSmemSleepItemModem     = 605u;  // also WPSS in pid 13 partition
+constexpr uint16_t kSmemSleepItemAdsp      = 606u;
+constexpr uint16_t kSmemSleepItemCdsp      = 607u;  // also SOCCP in pid 19
+constexpr uint16_t kSmemSleepItemSlpi      = 608u;
+constexpr uint16_t kSmemSleepItemGpu       = 609u;
+constexpr uint16_t kSmemSleepItemDisplay   = 610u;
+constexpr uint16_t kSmemSleepItemIsland    = 613u;
+constexpr uint16_t kSmemSleepItemApss      = 631u;
+constexpr uint16_t kSmemSleepPidGlobal     = 0xfffeu; // QCOM_SMEM_HOST_GLOBAL
+
+struct SmemSleepStats {
+    uint32_t version;        // version_id, or 4cc stat_type
+    uint32_t count;
+    uint64_t lastEnteredAt;  // CNTVCT / qtimer ticks
+    uint64_t lastExitedAt;
+    uint64_t accumulated;
+};
+
+struct SmemSleepStatsDelta {
+    int32_t  countDelta;
+    uint64_t accumDelta;     // ticks (unsigned wrap-safe when curr >= prev)
+    uint8_t  advanced;       // 1 if count/accum/last_entered moved
+    uint8_t  inSleep;        // 1 if curr.lastEnteredAt > curr.lastExitedAt
+};
+
+struct SmemSleepStatsSlot {
+    const char *name;
+    uint16_t    item;
+    uint16_t    pid;
+    uint8_t     global;      // 1 = prefer GLOBAL/GLOBAL partition
+};
+
+static constexpr SmemSleepStatsSlot kSmemSleepStatsSlots[] = {
+    { "apss",        kSmemSleepItemApss,    kSmemSleepPidGlobal, 1u },
+    { "modem",       kSmemSleepItemModem,   1u,                  0u },
+    { "adsp",        kSmemSleepItemAdsp,    2u,                  0u },
+    { "cdsp",        kSmemSleepItemCdsp,    5u,                  0u },
+    { "wpss",        kSmemSleepItemModem,   13u,                 0u },
+    { "soccp",       kSmemSleepItemCdsp,    19u,                 0u },
+    { "gpu",         kSmemSleepItemGpu,     0u,                  0u },
+    { "display",     kSmemSleepItemDisplay, 0u,                  0u },
+    { "slpi",        kSmemSleepItemSlpi,    3u,                  0u },
+    { "adsp_island", kSmemSleepItemIsland,  2u,                  0u },
+};
+constexpr uint32_t kSmemSleepStatsSlotCount =
+    static_cast<uint32_t>(sizeof(kSmemSleepStatsSlots) / sizeof(kSmemSleepStatsSlots[0]));
+constexpr uint32_t kSmemSleepStatsApssIndex = 0u;
+
+static inline uint32_t smemRdLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+static inline uint64_t smemRdLe64(const uint8_t *p) {
+    return static_cast<uint64_t>(smemRdLe32(p)) |
+           (static_cast<uint64_t>(smemRdLe32(p + 4)) << 32);
+}
+
+static inline void smemWrLe32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+    p[2] = static_cast<uint8_t>(v >> 16);
+    p[3] = static_cast<uint8_t>(v >> 24);
+}
+
+static inline void smemWrLe64(uint8_t *p, uint64_t v) {
+    smemWrLe32(p, static_cast<uint32_t>(v));
+    smemWrLe32(p + 4, static_cast<uint32_t>(v >> 32));
+}
+
+static inline bool smemSleepStatsDecode(const uint8_t *p, uint32_t n, SmemSleepStats *out) {
+    if (!p || !out || n < kSmemSleepStatsBytes) return false;
+    out->version       = smemRdLe32(p + 0u);
+    out->count         = smemRdLe32(p + 4u);
+    out->lastEnteredAt = smemRdLe64(p + 8u);
+    out->lastExitedAt  = smemRdLe64(p + 16u);
+    out->accumulated   = smemRdLe64(p + 24u);
+    return true;
+}
+
+static inline void smemSleepStatsEncode(uint8_t *p, const SmemSleepStats &s) {
+    if (!p) return;
+    smemWrLe32(p + 0u, s.version);
+    smemWrLe32(p + 4u, s.count);
+    smemWrLe64(p + 8u, s.lastEnteredAt);
+    smemWrLe64(p + 16u, s.lastExitedAt);
+    smemWrLe64(p + 24u, s.accumulated);
+}
+
+static inline bool smemSleepStatsInSleep(const SmemSleepStats &s) {
+    return s.lastEnteredAt > s.lastExitedAt;
+}
+
+// Linux qcom_print_stats: if currently asleep, add (now - last_entered) to accumulated.
+static inline uint64_t smemSleepStatsAccumAdjusted(const SmemSleepStats &s, uint64_t nowTicks) {
+    uint64_t acc = s.accumulated;
+    if (smemSleepStatsInSleep(s) && nowTicks > s.lastEnteredAt) {
+        acc += (nowTicks - s.lastEnteredAt);
+    }
+    return acc;
+}
+
+static inline uint64_t smemSleepStatsLastDurTicks(const SmemSleepStats &s) {
+    if (s.lastExitedAt >= s.lastEnteredAt) return s.lastExitedAt - s.lastEnteredAt;
+    return 0ULL; // still inside a sleep window
+}
+
+static inline SmemSleepStatsDelta smemSleepStatsDiff(const SmemSleepStats &prev,
+                                                     const SmemSleepStats &curr) {
+    SmemSleepStatsDelta d = {};
+    d.countDelta = static_cast<int32_t>(curr.count) - static_cast<int32_t>(prev.count);
+    d.accumDelta = (curr.accumulated >= prev.accumulated)
+                       ? (curr.accumulated - prev.accumulated) : 0ULL;
+    d.inSleep = smemSleepStatsInSleep(curr) ? 1u : 0u;
+    d.advanced = (curr.count != prev.count ||
+                  curr.accumulated != prev.accumulated ||
+                  curr.lastEnteredAt != prev.lastEnteredAt) ? 1u : 0u;
+    return d;
+}
+
+static inline const char *smemSleepStatsSlotName(uint32_t i) {
+    return (i < kSmemSleepStatsSlotCount) ? kSmemSleepStatsSlots[i].name : "slot";
+}
+
 } // namespace opd2515_lpm
 
 #endif // OPD2515_LPM_PROTO_H

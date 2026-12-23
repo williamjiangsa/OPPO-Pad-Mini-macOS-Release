@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 // Register `lpm` serial console commands (zero boot-time MMIO reads or writes).
+// `lpm sleepstats` reads SMEM only on the command worker, never on the PSCI idle path.
 void opd2515_lpm_init(void);
 
 // Global sleep-window hint used to back off periodic kernel timers (govThread, Buttons).

@@ -4,7 +4,7 @@
 // Zero MMIO reads/writes at boot.
 //   - `lpm stats`: strictly read-only ISV=1 dump of rpmh-stats-v4 (0x0c3f0000).
 //   - `lpm idle`:  prints PSCI OSI extended counters (cl5/ss3 denied, c4 fallback, cluster masks).
-//   - `lpm sleep`: shows current sleep-hint flag & DDR sleep floor status.
+//   - `lpm sleepstats`: SMEM sleep_stats (item 605/606/…/631) per subsystem; command-path only.
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
 
@@ -13,6 +13,10 @@
 #include <kern/thread_call.h>
 #include <stdint.h>
 #include <string.h>
+
+extern "C" {
+#include "qcom/QcomSmem.h"
+}
 
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -28,9 +32,10 @@ using namespace opd2515_lpm;
 namespace {
 
 enum LpmCmdMask : uint32_t {
-    kCmdStats = 1u << 0,
-    kCmdIdle  = 1u << 1,
-    kCmdRaw   = 1u << 2,
+    kCmdStats      = 1u << 0,
+    kCmdIdle       = 1u << 1,
+    kCmdRaw        = 1u << 2,
+    kCmdSleepStats = 1u << 3,
 };
 
 struct LpmState {
@@ -41,6 +46,15 @@ struct LpmState {
 };
 
 static LpmState gLpm = {};
+
+struct SleepStatsSnap {
+    bool           valid;
+    uint8_t        present[kSmemSleepStatsSlotCount];
+    SmemSleepStats rec[kSmemSleepStatsSlotCount];
+    uint64_t       cl5Enter;
+    uint64_t       cl5Try;
+};
+static SleepStatsSnap gSleepSnap = {};
 
 __attribute__((noinline))
 uint32_t lpmRd32(volatile uint8_t *base, uint32_t off) {
@@ -133,13 +147,149 @@ void dumpRpmhStats(bool raw) {
     map->release();
 }
 
+static uint64_t readQtimerTicks() {
+    uint64_t v = 0ULL;
+#if defined(__aarch64__)
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+#endif
+    return v;
+}
+
+static bool findSleepStatsItem(const QcomSmem *smem, const SmemSleepStatsSlot &slot,
+                               uint32_t *off, uint32_t *sz) {
+    QcomSmemPartition part = {};
+    if (slot.global) {
+        if (qcom_smem_partition(smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) == QcomSmemOk &&
+            qcom_smem_find(smem, &part, slot.item, off, sz) == QcomSmemOk && *sz >= kSmemSleepStatsBytes) {
+            return true;
+        }
+    }
+    if (qcom_smem_partition(smem, QCOM_SMEM_HOST_APPS, slot.pid, &part) == QcomSmemOk &&
+        qcom_smem_find(smem, &part, slot.item, off, sz) == QcomSmemOk && *sz >= kSmemSleepStatsBytes) {
+        return true;
+    }
+    if (!slot.global &&
+        qcom_smem_partition(smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) == QcomSmemOk &&
+        qcom_smem_find(smem, &part, slot.item, off, sz) == QcomSmemOk && *sz >= kSmemSleepStatsBytes) {
+        return true;
+    }
+    return false;
+}
+
+static void copySleepStatsRaw(volatile uint8_t *va, uint32_t off, uint8_t raw[kSmemSleepStatsBytes]) {
+    for (uint32_t i = 0u; i < kSmemSleepStatsBytes; i += 4u) {
+        const uint32_t w = lpmRd32(va, off + i);
+        raw[i + 0u] = static_cast<uint8_t>(w);
+        raw[i + 1u] = static_cast<uint8_t>(w >> 8);
+        raw[i + 2u] = static_cast<uint8_t>(w >> 16);
+        raw[i + 3u] = static_cast<uint8_t>(w >> 24);
+    }
+}
+
+// Command-path only. Never called from PSCI idle / CL5 hot path.
+__attribute__((noinline))
+void dumpSleepStats() {
+    IODeviceMemory *mem = IODeviceMemory::withRange(kSmemPhys, kSmemSize);
+    if (!mem) { sm8845_usbcon_printf("\r\n[lpm] sleepstats: IODeviceMemory failed\r\n"); return; }
+    IOMemoryMap *map = mem->map(static_cast<IOOptionBits>(kIOMapReadOnly) | static_cast<IOOptionBits>(kIOMapInhibitCache));
+    mem->release();
+    if (!map) { sm8845_usbcon_printf("\r\n[lpm] sleepstats: map failed\r\n"); return; }
+    volatile uint8_t *va = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+    QcomSmem smem = { va, kSmemSize };
+
+    SleepStatsSnap cur = {};
+    uint64_t cl5DenObs = 0, cl5Fb = 0, cl5ResNs = 0, cl5Down = 0;
+    opd2515_psci_idle_get_cl5_obs(&cur.cl5Enter, &cur.cl5Try, &cl5DenObs, &cl5Fb, &cl5ResNs, &cl5Down);
+    (void)cl5DenObs; (void)cl5Fb; (void)cl5ResNs; (void)cl5Down;
+
+    const uint64_t nowTicks = readQtimerTicks();
+    sm8845_usbcon_printf(
+        "\r\n[lpm] sleepstats smem@0x%llx item/pid table (SM8xxx generic; missing=absent on this SoC)\r\n",
+        static_cast<unsigned long long>(kSmemPhys));
+
+    for (uint32_t i = 0u; i < kSmemSleepStatsSlotCount; ++i) {
+        const SmemSleepStatsSlot &slot = kSmemSleepStatsSlots[i];
+        uint32_t off = 0u, sz = 0u;
+        if (!findSleepStatsItem(&smem, slot, &off, &sz)) {
+            sm8845_usbcon_printf("  %-12s item=%u pid=%u%s present=0\r\n",
+                                 slot.name, slot.item, slot.pid, slot.global ? "(global)" : "");
+            continue;
+        }
+        uint8_t raw[kSmemSleepStatsBytes] = {};
+        copySleepStatsRaw(va, off, raw);
+        SmemSleepStats rec = {};
+        if (!smemSleepStatsDecode(raw, kSmemSleepStatsBytes, &rec)) {
+            sm8845_usbcon_printf("  %-12s item=%u pid=%u%s present=1 decode=FAIL sz=%u\r\n",
+                                 slot.name, slot.item, slot.pid, slot.global ? "(global)" : "", sz);
+            continue;
+        }
+        cur.present[i] = 1u;
+        cur.rec[i] = rec;
+        const uint64_t accAdj = smemSleepStatsAccumAdjusted(rec, nowTicks);
+        const uint64_t lastDur = smemSleepStatsLastDurTicks(rec);
+        const uint32_t inSleep = smemSleepStatsInSleep(rec) ? 1u : 0u;
+        char tag[5] = {};
+        if (isPrintable4cc(rec.version)) {
+            tag[0] = static_cast<char>(rec.version & 0xffu);
+            tag[1] = static_cast<char>((rec.version >> 8) & 0xffu);
+            tag[2] = static_cast<char>((rec.version >> 16) & 0xffu);
+            tag[3] = static_cast<char>((rec.version >> 24) & 0xffu);
+        }
+        sm8845_usbcon_printf(
+            "  %-12s item=%u pid=%u%s present=1 ver=0x%x%s%s count=%u last_in=%llums last_out=%llums "
+            "accum=%llums last_dur=%llums in_sleep=%u\r\n",
+            slot.name, slot.item, slot.pid, slot.global ? "(global)" : "", rec.version,
+            tag[0] ? " tag=" : "", tag[0] ? tag : "",
+            rec.count,
+            static_cast<unsigned long long>(qtimerTicksToMs(rec.lastEnteredAt)),
+            static_cast<unsigned long long>(qtimerTicksToMs(rec.lastExitedAt)),
+            static_cast<unsigned long long>(qtimerTicksToMs(accAdj)),
+            static_cast<unsigned long long>(qtimerTicksToMs(lastDur)),
+            inSleep);
+    }
+
+    if (!gSleepSnap.valid) {
+        sm8845_usbcon_printf(
+            "[lpm] sleepstats delta: no previous snapshot (re-run `lpm sleepstats` after idle/CL5)\r\n"
+            "[lpm] sleepstats cl5: enter=%llu try=%llu (hook is command-path only; idle path does not read SMEM)\r\n",
+            static_cast<unsigned long long>(cur.cl5Enter),
+            static_cast<unsigned long long>(cur.cl5Try));
+    } else {
+        const SmemSleepStatsDelta apss = (cur.present[kSmemSleepStatsApssIndex] &&
+                                          gSleepSnap.present[kSmemSleepStatsApssIndex])
+            ? smemSleepStatsDiff(gSleepSnap.rec[kSmemSleepStatsApssIndex],
+                                 cur.rec[kSmemSleepStatsApssIndex])
+            : SmemSleepStatsDelta{};
+        const uint64_t cl5EnterD = (cur.cl5Enter >= gSleepSnap.cl5Enter)
+                                       ? (cur.cl5Enter - gSleepSnap.cl5Enter) : 0ULL;
+        const uint64_t cl5TryD = (cur.cl5Try >= gSleepSnap.cl5Try)
+                                     ? (cur.cl5Try - gSleepSnap.cl5Try) : 0ULL;
+        const char *hint = "no apss sleep_stats movement";
+        if (apss.advanced) hint = "apss sleep_stats advanced";
+        else if (cl5EnterD > 0ULL) hint = "cl5 entered but apss sleep_stats did not advance";
+        sm8845_usbcon_printf(
+            "[lpm] sleepstats delta: apss count_d=%d accum_d=%llums advanced=%u in_sleep=%u | "
+            "cl5 enter_d=%llu try_d=%llu -> %s\r\n",
+            apss.countDelta,
+            static_cast<unsigned long long>(qtimerTicksToMs(apss.accumDelta)),
+            apss.advanced, apss.inSleep,
+            static_cast<unsigned long long>(cl5EnterD),
+            static_cast<unsigned long long>(cl5TryD),
+            hint);
+    }
+    cur.valid = true;
+    gSleepSnap = cur;
+    map->release();
+}
+
 void onWork(thread_call_param_t, thread_call_param_t) {
     for (;;) {
         const uint32_t m = __atomic_exchange_n(&gLpm.pending, 0u, __ATOMIC_ACQ_REL);
         if (m == 0u) break;
-        if (m & kCmdIdle)  dumpIdle();
-        if (m & kCmdStats) dumpRpmhStats(false);
-        if (m & kCmdRaw)   dumpRpmhStats(true);
+        if (m & kCmdIdle)       dumpIdle();
+        if (m & kCmdStats)      dumpRpmhStats(false);
+        if (m & kCmdRaw)        dumpRpmhStats(true);
+        if (m & kCmdSleepStats) dumpSleepStats();
     }
 }
 
@@ -156,9 +306,11 @@ int cmdLpm(const char *line) {
     if (*arg == '\0' || strcmp(arg, "idle") == 0) queueCmd(kCmdIdle);
     else if (strcmp(arg, "stats") == 0)           queueCmd(kCmdStats);
     else if (strcmp(arg, "raw") == 0)             queueCmd(kCmdRaw);
-    else if (strcmp(arg, "all") == 0)             queueCmd(kCmdIdle | kCmdStats);
+    else if (strcmp(arg, "sleepstats") == 0 || strcmp(arg, "ss") == 0)
+                                                  queueCmd(kCmdSleepStats);
+    else if (strcmp(arg, "all") == 0)             queueCmd(kCmdIdle | kCmdStats | kCmdSleepStats);
     else {
-        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|raw|all>\r\n");
+        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|sleepstats|raw|all>\r\n");
     }
     return 1;
 }
