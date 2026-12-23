@@ -28,8 +28,9 @@ from typing import Any, Mapping
 
 #: Where the initramfs stages the repo helper scripts it reuses verbatim
 #: (``build_shngroot.py``, ``firmware_pins.py``, ``pack_sensors_registry.py``,
-#: ``prepare_esp_upgrade.py``, ``patch_bootimg_args.py``).
-DEFAULT_SCRIPTS_DIR = "/usr/lib/installer/scripts"
+#: ``prepare_esp_upgrade.py``, ``patch_bootimg_args.py``, ``extract_esp_kit.py``).
+#: Must match ``installer/build/initramfs/manifest.txt`` ``/opt/scripts/`` dests.
+DEFAULT_SCRIPTS_DIR = "/opt/scripts"
 
 #: Where the initramfs stages non-script data files (pins, prereqs, upstream
 #: ``gpt.py`` from UniXNU ``scripts/dual_sys/``).
