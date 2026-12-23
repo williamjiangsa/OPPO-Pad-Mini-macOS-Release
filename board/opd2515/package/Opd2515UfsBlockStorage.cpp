@@ -22,15 +22,24 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+
+#include "Opd2515UfsProto.h"
+#include "Opd2515Suspend.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" {
 int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
+uint32_t sm8845_ufs_get_inflight(void);
+void sm8845_ufs_set_gated(int on);
+uint32_t sm8845_ufs_get_gate_waiters(void);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int sm8845_ufs_esp_rw_active(void);
 int sm8845_ufs_esp_write_blocks(uint64_t rel_lba, uint32_t count, const void *src, int fua);
@@ -69,6 +78,186 @@ volatile uint32_t opd2515_ufs_esp_errors = 0;
 namespace {
 constexpr uint32_t kChunkBlocks = 64;   // 256 KiB per bounce chunk
 constexpr uint32_t kDefaultBlockBytes = 4096;
+
+#ifndef VM_WIMG_IO
+#define VM_WIMG_IO 0x2
+#endif
+
+opd2515_ufs_sus::Machine gUfsSus;
+IOLock *gUfsSusLock = nullptr;
+int gUfsSusEvt = 0;
+vm_offset_t gUfsHc = 0;
+uint32_t gUfsPowerReg = 0u;
+volatile uint32_t gUfsIokitInflight = 0u;
+
+inline uint32_t ufsHcRd(uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t *>(gUfsHc + off);
+}
+inline void ufsHcWr(uint32_t off, uint32_t v) {
+    *reinterpret_cast<volatile uint32_t *>(gUfsHc + off) = v;
+}
+inline void ufsDsb() { __asm__ volatile("dsb sy" ::: "memory"); }
+
+uint32_t ufsLiveInflight() {
+    uint32_t iokit = __atomic_load_n(&gUfsIokitInflight, __ATOMIC_SEQ_CST);
+    uint32_t hw = 0u;
+    hw = sm8845_ufs_get_inflight();
+    return iokit | hw;
+}
+
+// Park new IO while gated. Does not submit (so ufsPreReadDdrBoost never fires).
+void ufsWaitGateThenBegin() {
+    if (!gUfsSusLock) {
+        __atomic_fetch_add(&gUfsIokitInflight, 1u, __ATOMIC_SEQ_CST);
+        return;
+    }
+    IOLockLock(gUfsSusLock);
+    while (gUfsSus.gated) {
+        gUfsSus.parked++;
+        IOLockSleep(gUfsSusLock, &gUfsSusEvt, THREAD_UNINT);
+        if (gUfsSus.parked) gUfsSus.parked--;
+    }
+    __atomic_fetch_add(&gUfsIokitInflight, 1u, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gUfsSusLock);
+}
+
+void ufsEndIo() {
+    __atomic_fetch_sub(&gUfsIokitInflight, 1u, __ATOMIC_SEQ_CST);
+}
+
+bool ufsHcMap() {
+    if (gUfsHc) return true;
+    gUfsHc = ml_io_map_unmappable(static_cast<vm_offset_t>(opd2515_ufs_sus::kUfshcPhys),
+                                  opd2515_ufs_sus::kUfshcSize, VM_WIMG_IO);
+    return gUfsHc != 0;
+}
+
+// Manual UIC Hibernate. Matches try_hiber_exit in 0007 (opcode 0x18 / UHXS bit 5).
+int ufsUicHiber(bool enter) {
+    using namespace opd2515_ufs_sus;
+    if (!ufsHcMap()) return -1;
+    if ((ufsHcRd(kRegHcs) & kHcsUcrdy) == 0u) return -1;
+    ufsHcWr(kRegIs, 0xffffffffu);
+    ufsHcWr(kRegUcmdArg1, 0u);
+    ufsHcWr(kRegUcmdArg2, 0u);
+    ufsHcWr(kRegUcmdArg3, 0u);
+    ufsDsb();
+    ufsHcWr(kRegUicCmd, enter ? kUicHiberEnter : kUicHiberExit);
+    uint32_t spins = 0u;
+    while ((ufsHcRd(kRegIs) & kIsUccs) == 0u && spins < 500u) {
+        IODelay(1000);
+        spins++;
+    }
+    const uint32_t is1 = ufsHcRd(kRegIs);
+    const uint32_t arg2 = ufsHcRd(kRegUcmdArg2) & 0xffu;
+    const uint32_t wantSt = enter ? kIsUhes : kIsUhxs;
+    int rc = -1;
+    if ((is1 & kIsUccs) && arg2 == 0u) {
+        spins = 0u;
+        while ((ufsHcRd(kRegIs) & wantSt) == 0u && spins < 500u) {
+            IODelay(1000);
+            spins++;
+        }
+        rc = ((ufsHcRd(kRegIs) & wantSt) != 0u) ? 0 : -1;
+    }
+    const uint32_t is2 = ufsHcRd(kRegIs);
+    ufsHcWr(kRegIs, is2 & (kIsUccs | kIsUhxs | kIsUhes | kIsUpms));
+    sm8845_usbcon_printf("[ufs] DME_HIBER_%s arg2=0x%x IS=0x%x->0x%x rc=%d\r\n",
+                         enter ? "ENTER" : "EXIT", arg2, is1, is2, rc);
+    return rc;
+}
+
+void ufsAhitSetMs(uint32_t ms) {
+    if (!ufsHcMap()) return;
+    ufsHcWr(opd2515_ufs_sus::kRegAhit, opd2515_ufs_sus::ahitEncodeMs(ms));
+}
+
+int ufsPowerPrepare(void *) {
+    if (!gUfsSusLock) return 0;
+    IOLockLock(gUfsSusLock);
+    const uint32_t inf = ufsLiveInflight();
+    const uint32_t parked = gUfsSus.parked + sm8845_ufs_get_gate_waiters();
+    const int rc = opd2515_ufs_sus::prepare(gUfsSus, inf, parked);
+    IOLockUnlock(gUfsSusLock);
+    return rc;
+}
+
+int ufsPowerOff(void *) {
+    // Off order prio 50: UFS quiesces BEFORE interconnect (80) drops MC0/SH0.
+    // This function must not issue any UFS READ/WRITE — that would re-enter
+    // run_cmd_slot → ufsPreReadDdrBoost() and fight the sleep DDR floor.
+    // Kernel gate FIRST so RootWindows/VFS (sm8845_ufs_read_blocks) cannot sneak
+    // a command in during drain; IOKit overlay is extra (does not submit).
+    if (!gUfsSusLock) return -1;
+    sm8845_ufs_set_gated(1);
+    IOLockLock(gUfsSusLock);
+    opd2515_ufs_sus::setHwGated(gUfsSus, 1);
+    const int started = opd2515_ufs_sus::beginOff(gUfsSus);
+    IOLockUnlock(gUfsSusLock);
+    if (started < 0) {
+        sm8845_ufs_set_gated(0);
+        return started;
+    }
+
+    for (;;) {
+        IOLockLock(gUfsSusLock);
+        const uint32_t inf = ufsLiveInflight();
+        const int d = opd2515_ufs_sus::drainTick(gUfsSus, inf, 1u);
+        IOLockUnlock(gUfsSusLock);
+        if (d == 1) break;
+        if (d < 0) {
+            sm8845_usbcon_printf("[ufs] s2idle OFF drain timeout inf=%u — cancel, not quiesced\r\n",
+                                 inf);
+            return -1;
+        }
+        IOSleep(1);
+    }
+
+    ufsAhitSetMs(1u); // Auto-Hibern8 1 ms idle (JESD223D AHIT @ +0x18)
+    if (ufsUicHiber(true) != 0) {
+        sm8845_usbcon_printf("[ufs] s2idle OFF HIBER_ENTER failed — cancel\r\n");
+        return -1;
+    }
+    IOLockLock(gUfsSusLock);
+    const int q = opd2515_ufs_sus::markQuiesced(gUfsSus);
+    IOLockUnlock(gUfsSusLock);
+    sm8845_usbcon_printf("[ufs] s2idle OFF quiesced=%d (AHIT+DME_HIBER_ENTER; no IO)\r\n", q);
+    return (q < 0) ? -1 : 0;
+}
+
+int ufsPowerOn(void *) {
+    // On order: interconnect (80) already restored DDR votes; we exit H8 last.
+    if (!gUfsSusLock) return 0;
+    IOLockLock(gUfsSusLock);
+    const int need = opd2515_ufs_sus::beginOn(gUfsSus);
+    const uint8_t wasH8 = gUfsSus.hibern8;
+    IOLockUnlock(gUfsSusLock);
+    if (need == 0) return 0;
+    if (wasH8) {
+        ufsAhitSetMs(0u);
+        (void)ufsUicHiber(false); // DME_HIBER_EXIT 0x18, same as probe try_hiber_exit
+    }
+    IOLockLock(gUfsSusLock);
+    opd2515_ufs_sus::finishOn(gUfsSus);
+    IOLockWakeup(gUfsSusLock, &gUfsSusEvt, false);
+    IOLockUnlock(gUfsSusLock);
+    sm8845_ufs_set_gated(0); // LAST: VFS/RootWindows may enter run_cmd_slot again
+    sm8845_usbcon_printf("[ufs] s2idle ON (hibern8_was=%u, parked released)\r\n", wasH8);
+    return 0;
+}
+
+void ufsRegisterPowerContract() {
+    if (__atomic_exchange_n(&gUfsPowerReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    if (!gUfsSusLock) gUfsSusLock = IOLockAlloc();
+    opd2515_ufs_sus::init(gUfsSus);
+    static const Opd2515PowerDriver kDrv = {
+        "ufs", kOpdPrioStorage, 1u, ufsPowerPrepare, ufsPowerOff, ufsPowerOn, nullptr
+    };
+    const int rc = opd2515_power_register(&kDrv);
+    sm8845_usbcon_printf("[ufs] power contract register rc=%d (prio=%u; off before DDR, on after)\r\n",
+                         rc, kOpdPrioStorage);
+}
+
 }
 
 class Opd2515UfsBlockDevice : public IOBlockStorageDevice {
@@ -190,6 +379,7 @@ IOReturn Opd2515UfsBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
     uint64_t doneBlocks = 0;
     IOReturn result = kIOReturnSuccess;
 
+    ufsWaitGateThenBegin();
     IOLockLock(ioLock);
     while (doneBlocks < count) {
         const uint32_t take = (count - doneBlocks > kChunkBlocks)
@@ -209,6 +399,7 @@ IOReturn Opd2515UfsBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
         doneBlocks += take;
     }
     IOLockUnlock(ioLock);
+    ufsEndIo();
 
     __atomic_fetch_add(&opd2515_ufs_iokit_reads, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&opd2515_ufs_iokit_bytes, doneBlocks * blockBytes, __ATOMIC_RELAXED);
@@ -369,6 +560,7 @@ IOReturn Opd2515EspBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
     uint64_t doneBlocks = 0;
     IOReturn result = kIOReturnSuccess;
 
+    ufsWaitGateThenBegin();
     IOLockLock(ioLock);
     while (doneBlocks < count) {
         const uint32_t take = (count - doneBlocks > kChunkBlocks)
@@ -406,6 +598,7 @@ IOReturn Opd2515EspBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UIn
         doneBlocks += take;
     }
     IOLockUnlock(ioLock);
+    ufsEndIo();
 
     if (isWrite) {
         __atomic_fetch_add(&opd2515_ufs_esp_writes, 1, __ATOMIC_RELAXED);
@@ -532,6 +725,7 @@ void storageBringupWorker(void *, wait_result_t)
         IOLog("OPD2515-Storage: sm8845_ufs not ready within 15s\n");
         thread_terminate(current_thread());
     }
+    ufsRegisterPowerContract();
     IOLog("OPD2515-Storage: UFS ready (%llu blocks x %u B, RO)\n",
           (unsigned long long)blocks, blkSize);
 

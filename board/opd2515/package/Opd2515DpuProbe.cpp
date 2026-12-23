@@ -29,6 +29,7 @@
 #include "Opd2515PowerProto.h"
 #include "Opd2515DisplayProto.h"
 #include "Opd2515Backlight.h"
+#include "Opd2515Suspend.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
 
@@ -1301,6 +1302,64 @@ void opd2515_dpu_set_panel_sleep(int sleep) {
     runDsiPanelSleep(sleep != 0);
 }
 
+static opd2515_disp_sus::Snap gDispSnap = { 1u, 0u, 0u, 55u };
+static uint32_t gDispPowerReg = 0u;
+
+void dpuEnsureUlps() {
+    if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u) return;
+    if (gDsiLock) IOLockLock(gDsiLock);
+    volatile uint8_t *dsi = nullptr;
+    IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
+    if (dsiMap && dsi) {
+        (void)dsi0EnterUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
+    }
+    if (dsiMap) dsiMap->release();
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+}
+
+int dpuPowerPrepare(void *) {
+    return 0;
+}
+
+int dpuPowerOff(void *) {
+    uint8_t asleep = 0u, ulps = 0u, bl = 55u;
+    if (gDsiLock) IOLockLock(gDsiLock);
+    asleep = gPanelAsleep ? 1u : 0u;
+    ulps = (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+    int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
+    if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    bl = static_cast<uint8_t>(pct);
+    const opd2515_disp_sus::Action act = opd2515_disp_sus::beginOff(gDispSnap, asleep, ulps, bl);
+    if (act == opd2515_disp_sus::kSleepIn) {
+        runDsiPanelSleep(true);
+    } else if (act == opd2515_disp_sus::kEnsureUlps) {
+        dpuEnsureUlps();
+    }
+    sm8845_usbcon_printf("\r\n[dpu] s2idle OFF act=%u (1=sleep-in 2=ulps 0=already) asleep=%u ulps=%u\r\n",
+                         act, asleep, ulps);
+    return 0;
+}
+
+int dpuPowerOn(void *) {
+    const opd2515_disp_sus::Action act = opd2515_disp_sus::beginOn(gDispSnap);
+    if (act == opd2515_disp_sus::kWakeOut) {
+        runDsiPanelSleep(false);
+    }
+    sm8845_usbcon_printf("\r\n[dpu] s2idle ON act=%u (0=keep-screen-off/nop 3=wake-out)\r\n", act);
+    return 0;
+}
+
+void dpuRegisterPowerContract() {
+    if (__atomic_exchange_n(&gDispPowerReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    static const Opd2515PowerDriver kDrv = {
+        "dpu", kOpdPrioDisplay, 1u, dpuPowerPrepare, dpuPowerOff, dpuPowerOn, nullptr
+    };
+    const int rc = opd2515_power_register(&kDrv);
+    sm8845_usbcon_printf("[dpu] power contract register rc=%d (prio=%u)\r\n", rc, kOpdPrioDisplay);
+}
+
 bool opd2515_dpu_set_fps(uint32_t hz) {
     if (!opd2515_disp::findModeByHz(hz)) return false;
     if (__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE) == hz) return true;
@@ -1315,6 +1374,7 @@ uint32_t opd2515_dpu_get_fps(void) {
 void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
     if (!gCb3Lock) gCb3Lock = IOLockAlloc();
+    dpuRegisterPowerContract();
     unsigned bootHz = 120u;
     if (PE_parse_boot_argn("vsync", &bootHz, sizeof(bootHz)) && opd2515_disp::findModeByHz(bootHz)) {
         __atomic_store_n(&gFpsCur, bootHz, __ATOMIC_RELEASE);
