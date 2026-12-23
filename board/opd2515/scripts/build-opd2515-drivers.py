@@ -2209,6 +2209,7 @@ dp_src = KITS / 'Opd2515Dp.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
 suspend_src = KITS / 'Opd2515Suspend.cpp'
 forensics_src = KITS / 'Opd2515SleepForensics.cpp'
+platform_sleep_src = KITS / 'Opd2515PlatformSleep.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
@@ -2239,6 +2240,7 @@ board_tasks = [
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, suspend_src, BOARD_OUT / 'Opd2515Suspend.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, forensics_src, BOARD_OUT / 'Opd2515SleepForensics.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, platform_sleep_src, BOARD_OUT / 'Opd2515PlatformSleep.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -2914,6 +2916,7 @@ objects = [
     BOARD_OUT / 'Opd2515Lpm.o',
     BOARD_OUT / 'Opd2515Suspend.o',
     BOARD_OUT / 'Opd2515SleepForensics.o',
+    BOARD_OUT / 'Opd2515PlatformSleep.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
