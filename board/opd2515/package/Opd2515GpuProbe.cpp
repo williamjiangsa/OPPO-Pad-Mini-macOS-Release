@@ -9,6 +9,10 @@
 //      OOB clear -> 3s heartbeat -> gmu_force_off -> gx_check -> SMMU restore -> power_back -> diff.
 //   3: Same as 2, using clean Linux a6xx_gmu_shutdown (PREPARE_SLUMBER) with fallback to gmu_force_off.
 //
+// Boot-arg `opd-gpu-minbw-off=1`: keep GPU interconnect vote at OPP-matched bus idx
+// (rollback). Default is MINBW ON: idle GPU votes qcom,bus-table-ddr[0]=0 kbps via
+// HFI GX_BW_PERF_VOTE. This is the GPU CX/GBIF vote, NOT APPS RPMh MC0/SH0.
+//
 // Hardware constants verified against OPD2515 capture/live.dts, Boot #21 RO log,
 // OPD2515 ColorOS msm_kgsl.ko, and Mesa freedreno a6xx_gmu.xml / a6xx.xml.
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1628,9 +1632,11 @@ bool hfiSend(const char *what, uint32_t id, uint32_t *msg, uint32_t words, uint3
     return true;
 }
 
-// Stage 7D.2 GMU IFPC & MINBW runtime state (strictly DEFAULT OFF at boot!)
+// Stage 7D.2 GMU IFPC & MINBW runtime state.
+// IFPC runtime (gGpuIfpcWant) stays DEFAULT OFF until stage7 / `gpu ifpc on`.
+// MINBW (idle GPU bus idx 0) is DEFAULT ON; `opd-gpu-minbw-off=1` rolls back.
 bool              gIfpcArmed       = false;
-volatile uint32_t gGpuMinbwWant    = 0u;
+volatile uint32_t gGpuMinbwWant    = 1u;
 volatile uint32_t gGpuMinbwActive  = 0u;
 volatile uint32_t gGpuIfpcWant     = 0u;
 volatile uint32_t gGpuIfpcOn       = 0u;
@@ -2104,7 +2110,9 @@ bool gmuUp(uint32_t speed) {
     {
         uint32_t feature[4] = { 0u, 9u, 1u, 0x1680u }; // HFI_FEATURE_IFPC=9, enable=1, hysteresis=0x1680
         gIfpcArmed = hfiSend("FEATURE_CTRL(IFPC)", 11, feature, 4);
-        IOLog("OPD2515-GPU: HFI FEATURE_CTRL(IFPC) %s (runtime default OFF until `gpu ifpc on`)\n",
+        // GMU FEATURE_CTRL is the hardware arm. Runtime GX collapse still waits for
+        // gGpuIfpcWant (stage7 after 75s calls opd2515_gpu_set_ifpc(1), or `gpu ifpc on`).
+        IOLog("OPD2515-GPU: HFI FEATURE_CTRL(IFPC) %s (runtime gated on gGpuIfpcWant / stage7)\n",
               gIfpcArmed ? "ARMED" : "REFUSED");
     }
     if (!hfiSend("core_fw_start", 14, empty, 2) ||
@@ -2898,7 +2906,8 @@ void gpuIfpcTick() {
             gIfpcIdleSinceNs = 0ULL;
         } else {
             if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
-            if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u &&
+            const bool wantMbw = (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u);
+            if (wantMbw && __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u &&
                 (nowNs - gIfpcIdleSinceNs) >= 80ULL * NSEC_PER_MSEC) {
                 IOLockLock(gSubmitLock);
                 const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
@@ -2930,7 +2939,8 @@ void gpuIfpcTick() {
                     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
                     if (cur < 1u || cur >= gNumGpu) cur = 1u;
                     __atomic_store_n(&gIfpcSavedOpp, cur, __ATOMIC_RELEASE);
-                    (void)gpuVoteOpp(1u, true, true); // 195 MHz + bus level 0 (MINBW)
+                    const bool wantMbw = (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u);
+                    (void)gpuVoteOpp(1u, true, wantMbw); // 195 MHz; bus idx 0 only if MINBW want
                     const bool prevQ = gWlogQuiet;
                     gWlogQuiet = true;
                     W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
@@ -4703,6 +4713,11 @@ void opd2515_gpu_set_ifpc(int on) {
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
+void opd2515_gpu_set_minbw(int on) {
+    __atomic_store_n(&gGpuMinbwWant, on ? 1u : 0u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+}
+
 void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -4782,13 +4797,14 @@ static int opd2515GpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "dcvs status") == 0 || strcmp(arg, "dcvs") == 0) {
         sm8845_usbcon_printf(
-            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u)\r\n",
+            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu tcap=%u minbw=%u(want=%u) bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u)\r\n",
             __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gGpuBusyPct, __ATOMIC_ACQUIRE),
             gDcvs.changes, (unsigned long long)gDcvs.idleMs, gDcvs.thermalCapOpp,
             __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gGpuBwDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE),
             gBwDcvs.lastBwMbps, gBwDcvs.lastWaitPct, gBwDcvs.lastAbMbps,
@@ -4829,13 +4845,26 @@ static int opd2515GpuUsbconCmd(const char *line) {
     if (strcmp(arg, "minbw on") == 0) {
         __atomic_store_n(&gGpuMinbwWant, 1u, __ATOMIC_RELEASE);
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
-        sm8845_usbcon_printf("\r\n[gpu] minbw ON\r\n");
+        sm8845_usbcon_printf("\r\n[gpu] minbw ON (want=1 active=%u)\r\n",
+                             __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE));
         return 1;
     }
     if (strcmp(arg, "minbw off") == 0) {
         __atomic_store_n(&gGpuMinbwWant, 0u, __ATOMIC_RELEASE);
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
-        sm8845_usbcon_printf("\r\n[gpu] minbw OFF\r\n");
+        sm8845_usbcon_printf("\r\n[gpu] minbw OFF (want=0 active=%u)\r\n",
+                             __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE));
+        return 1;
+    }
+    if (strcmp(arg, "minbw") == 0 || strcmp(arg, "minbw status") == 0) {
+        sm8845_usbcon_printf(
+            "\r\n[gpu] minbw want=%u active=%u bw_idx=%u(%uK) opp=%u(%uMHz) (opd-gpu-minbw-off=1 to disable)\r\n",
+            __atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuBwKbps, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE));
         return 1;
     }
     if (strcmp(arg, "ifpc on") == 0) {
@@ -5061,13 +5090,20 @@ static int opd2515GpuUsbconCmd(const char *line) {
                              __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE));
         return 1;
     }
-    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
+    sm8845_usbcon_printf("\r\n[gpu] usage: gpu | gpu status | gpu agx | gpu opp <1..17> | gpu dcvs|bwdcvs|ifpc|minbw|abq <on|off|status> | gpu acd|actlr|llcc | gpu idle_util <50..90>\r\n");
     return 1;
 }
 
 void opd2515_gpu_probe(void) {
     unsigned level = 0;
     if (!PE_parse_boot_argn("gpuprobe", &level, sizeof(level)) || level == 0) return;
+    uint32_t minbwOff = 0u;
+    (void)PE_parse_boot_argn("opd-gpu-minbw-off", &minbwOff, sizeof(minbwOff));
+    if (minbwOff != 0u) {
+        __atomic_store_n(&gGpuMinbwWant, 0u, __ATOMIC_RELEASE);
+    }
+    IOLog("OPD2515-GPU: MINBW want=%u (opd-gpu-minbw-off=%u)\n",
+          __atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE), minbwOff);
     sm8845_usbcon_register_cmd(opd2515GpuUsbconCmd);
     thread_t thread = nullptr;
     if (kernel_thread_start(runGpuProbe, reinterpret_cast<void *>(static_cast<uintptr_t>(level)), &thread) == KERN_SUCCESS) {
