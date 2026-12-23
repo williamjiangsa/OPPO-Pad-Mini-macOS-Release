@@ -282,6 +282,13 @@ inline uint32_t scmiLookupLevelKhz(const ScmiPerfLevel *levels, uint32_t count, 
     return 0u;
 }
 
+// Skip redundant FastChannel doorbell when the target equals the last issued value
+// (Opd2515ThermalPower.cpp scmiFastSet; Gate C host tests).
+inline bool scmiFastSetShouldSkip(uint32_t curLevel, uint32_t curKhz,
+                                  uint32_t targetLevel, uint32_t targetKhz) {
+    return curLevel == targetLevel && curKhz == targetKhz;
+}
+
 struct ScmiFastChannelInfo {
     uint32_t attrs;
     uint32_t rateLimit;

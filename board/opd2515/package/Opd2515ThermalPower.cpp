@@ -436,7 +436,7 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
     const uint32_t khz     = ds.levels[idx].khz;
     // Skip redundant FastChannel doorbell when the target equals the last issued value.
     // onepluspad-class skip: same OPP re-issue was the bulk of idle SCMI traffic.
-    if (ds.curLevel == lvlVal && ds.curKhz == khz) {
+    if (scmiFastSetShouldSkip(ds.curLevel, ds.curKhz, lvlVal, khz)) {
         return true;
     }
     mmioWr32(base, chanOff, lvlVal);
