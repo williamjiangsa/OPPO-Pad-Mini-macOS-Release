@@ -8,8 +8,9 @@
 ## 0. 一句话现状（务必先读）
 
 - 今天真正落地的收益来自**息屏自适应降频 / 降轮询 / GPU 空载降 bus vote / 调度不上 Prime**，**不是**“深度睡眠”。
-- **睡眠骨架（worker D）机制已建，但没有任何驱动注册进 sequencer**：`opd2515_power_register` / `seqRegister` 目前**无调用方**，`gSeq.n` 实际为 `0`，`enter_platform_sleep` 仍是 stub、`platform_live=0`、平台钩子是 SS3 stub。
-  - 结论：`opd-sleep-en=1` 现在只会走 **dry-run**，`pm sleep status` 会显示 `n=0 platform_live=0`，**不会真睡、也不会挂死**（SuspendProto.h:19 注释保证 fail-safe）。
+- **睡眠骨架已并入全部通道，且六个驱动已注册进 sequencer**（各自 probe 阶段无条件 `opd2515_power_register`，均由 `__atomic_exchange` once-guard 去重）：`gpu`(Leaf)、`dpu`(Display)、`usbnet`/`usbcon`/`awdl`(Net)、`ufs`(Storage)。正常起机后 `gSeq.n` 约为 `6`。
+  - 但 `enter_platform_sleep` 仍是 **STUB 返回 0、`platform_live=0`**（Suspend.cpp:124-160），且 `opd-sleep-en=0` 时 sequencer **永不自动运行**（不挂 sleep interest、Touch 45s keepalive 仍在）。
+  - 结论：默认起机 `pm sleep status` 显示 `opd-sleep-en=0 n≈6 platform_live=0`；即便 `opd-sleep-en=1` 触发，也只是 **fake sleep**（prepare/off → 立即 Resuming），**不会真把 SoC 睡下去、也不会挂死**（SuspendProto.h:19 保证 fail-safe）。真正的 s2idle 尚未实现。
 - 与 #48（power assertion 清理）解耦：`tools/tablet/OPDUnlock/OPDAudioSpinGuard.h`（PR #69）修的是 `audiomxd` 0ms 自旋；在**无真睡眠架构**下，清理 IOPMAssertion 的功耗收益 ≈ 0。见 `docs/orchestration/assertion-cleanup-48.md`。
 
 ---
@@ -23,7 +24,8 @@
 | `opd-stage7` | **`2`（baked, board.toml:250）**；ThermalPower 内 `s7=2u` | 75s settle 后自动开启 Stage 7 策略：CPU governor + GPU DCVS + IFPC + C4/CL5 idle（`Opd2515ThermalPower.cpp:2348-2407`） | `opd-stage7=0` 或 `opd-stage7-off=1` 恢复 Hot-Toggle 默认 OFF（`:8,13,2407-2409`） | 中：影响整机主动调频，首轮验证建议先 `opd-stage7-off=1` 观测再放开 |
 | `opd-cl5-off` | `0`（代码默认，baked 中**无**）；LpmProto:42 / 0014 patch | `=1` 时 Stage 7 idle **只到 C4、不进 CL5**（默认允许 CL5，SS3 从不自动） | 去掉该 arg 即恢复 CL5 自动；连续 8 次 SMC 错误 fail-closed 降回 C4 | 中：CL5 属深度休眠，按 AGENTS “Hot-Toggle First” 首验应置 `1`（关 CL5） |
 | `opd-gpu-minbw-off` | `0`（代码默认，baked 中**无**）；GpuProbe:1637 | `=1` 关闭 GPU 空载 MINBW 降 bus vote（默认 MINBW **ON**，空闲把互联 vote 降到 OPP-matched bus idx / idle idx 0） | 去掉该 arg 恢复 MINBW 开启 | 低-中：GPU 带宽/延迟敏感，需 `gpu minbw` 实测 |
-| `opd-sleep-en` | `0`（Suspend:50,280） | `=1` 挂 `IOPMrootDomain` sleep/wake interest，并**停用 Touch 45s fake user-activity keepalive**（TouchHid:937-1122），让 macOS 可 idle-sleep | 保持 `0` 即默认不排 sequencer、keepalive 仍在 | 高：**当前 sequencer 无驱动注册**，`=1` 只 dry-run；深度睡眠未实测，**首验必须 `0`** |
+| `opd-sleep-en` | `0`（Suspend:50,280） | `=1` 挂 `IOPMrootDomain` sleep/wake interest，并**停用 Touch 45s fake user-activity keepalive**（TouchHid:937-1122），让 macOS 可 idle-sleep | 保持 `0` 即默认不排 sequencer、keepalive 仍在 | 高：六个驱动虽已注册进 sequencer，但 `enter_platform_sleep` 仍是返回 0 的 STUB、`platform_live=0`，`=1` 只 fake-sleep 不真下电；深度睡眠未实测，**首验必须 `0`** |
+| `opd-con-sleep` | `0`（代码默认，baked 中**无**；Suspend:102-104） | 仅当 `opd-sleep-en=1` 才有意义：`opd-con-sleep=1` 让 usbcon 在 s2idle 期间**保留**其 poll（不彻底静默）；默认 0 = 睡眠时停串口轮询 | 去掉该 arg 恢复“睡眠即停 console poll” | 低：属 s2idle 串口门控（patch 0046），真睡眠前不影响默认路径 |
 | `opd-ss3-en` | **代码/patch/board.toml 均未找到该 boot-arg** | 期望的 SS3（最深 idle）门控 | — | — ：**`待真机核对` / 疑未实现**；SS3 目前只是 stub（SuspendProto:19），`lpm idle` 里 SS3 计数应恒 0 |
 | `btn-poll-slow` | `200`（Buttons:134 `kPollMsSlowDefault`，baked 中**无**） | 息屏**空闲**观测轮询周期：默认从旧 `30ms` 自适应退避到 `200ms`（screen-off 后 `3000ms` 内、或 `1500ms` 内有任何按键仍维持 30ms 快档；Buttons:116-143,856-873） | `btn-poll-slow=0` 或 `=30` 回退固定 30ms；串口 `btn poll off` 亦停 | 低-中：最坏按下→亮屏 200ms 检测 + 45ms 释放确认 = 245ms，仍在 <300ms 唤醒预算内 |
 | `opd2515_amp_mode` | 非 0（0033 patch） | AMP 边界调度：FG/IN/非系统 FIXPRI 落 Prime，DF/UT/BG 落 Perf(E) | `opd2515_amp_mode=0` → 全 8 核对称 free_spill、全部走 boot_pset（E） | 中：核心调度改动，需 `sched_amp_host_test` 与实机负载双验 |
@@ -46,8 +48,8 @@
 | 命令 | 用途 | 关键字段读法 |
 |---|---|---|
 | `sys snap` | 全量快照，健康基线 | 必须 `smmu_err=0`；对齐前后 `new_ips==0`、`pid_drift=={}` |
-| `pm sleep status` | 睡眠门控状态（Suspend:11,181） | `opd-sleep-en=%u interest=%u n=%u platform_live=%u skip=%u state=%s`；**首验应见 `n=0 platform_live=0`**（无驱动注册、平台 stub） |
-| `pm suspendlist` | 列出已注册电源驱动（Suspend:162-168） | 当前预期 `n=0`；`gSeq.n==0` 会打印空表提示 |
+| `pm sleep status` | 睡眠门控状态（Suspend:11,181） | `opd-sleep-en=%u interest=%u n=%u platform_live=%u skip=%u state=%s`；**首验应见 `opd-sleep-en=0 n≈6 platform_live=0`**（驱动已注册，但 sleep-en 关、平台 stub，故不排 sequencer） |
+| `pm suspendlist` | 列出已注册电源驱动（Suspend:162-168） | 应列出约 6 条：`gpu(prio10)/dpu(20)/usbnet(40)/usbcon(40)/awdl(40)/ufs(50)`，off-order 低 prio 先；空表只会出现在这些驱动 probe 之前 |
 | `pm suspend dryrun` | 跑一遍 sequencer 但不真正下电（Suspend:210-227） | 读 `prepared/offed/resumed`、`endReason`；验证 off→on 逆序 & 两阶段屏障（L-20） |
 | `pm forensics` | 读 PMK8550 SDAM 跨复位取证（SleepForensics / Rtc） | 关键 cells `0xac / 0xb0 / 0xb4`；boot# / stage / reason / elapsed / polls / marks |
 | `pm forensics mark <n>` | 手动打标记点，验证记录写入 | 打完立即 `pm forensics` 应见新 mark |
@@ -86,7 +88,8 @@
 **睡眠骨架（机制就绪、未通电）**
 - 两态 `kOff/kOn` 契约 + 优先级带 `kOpdPrioLeaf(GPU/传感)=10 … kOpdPrioStorage(UFS, Auto-Hibern8 先于 DDR vote drop)=50 … kOpdPrioPlatform(RPMh last)=100`。
 - sequencer prepare→off（正序）/ resume→cancel（逆序）+ dry-run + fail 记录 + `skipPlatform` 计算。
-- **但 0 个驱动注册**、平台 sleep 是 stub、SS3 是 stub、默认 `opd-sleep-en=0`。当前仅“可观测、可演练”，尚不可“真睡”。
+- **六个驱动已无条件注册进 sequencer**（`gpu/dpu/usbnet/usbcon/awdl/ufs`，各带 once-guard），off-order 即按上表优先级排布：`UFS(50) 先于 interconnect(80)/platform(100) → 真睡眠时 UFS Auto-Hibern8 在 DDR vote drop 之前静默，正面化解 “DDR<16.5GB/s 破坏 UFS/APFS 哈希” 死结`（对应 patch `0045-opd2515-ufs-s2idle-gate` / `0046-opd2515-usbcon-s2idle-gate`）。
+- **但 `enter_platform_sleep` 仍是返回 0 的 STUB、`platform_live=0`、SS3 是 stub、默认 `opd-sleep-en=0`**：契约与下/上电顺序“已接线、可 dry-run、可观测”，**真 s2idle 尚未实现**，不得据此宣称已省电。
 
 ---
 
@@ -96,7 +99,7 @@
 2. 只读体检：`bash scripts/check_prereqs.sh`，须 `FAIL: 0`；`fastboot getvar product` **必须 `canoe`**。
 3. 纯内存启动（**不写盘、不加 `--init-data`**）：`bash scripts/boot_macos.sh`。
 4. 起串口：`python3 scripts/usb_console.py`，控制台就绪后 `sys snap` → 确认 **`smmu_err=0`**。
-5. 确认“非真睡”基线：`pm sleep status` → 应 `opd-sleep-en=0 n=0 platform_live=0`；`pm suspendlist` → 空表。
+5. 确认“契约已接线、但非真睡”基线：`pm sleep status` → 应 `opd-sleep-en=0 n≈6 platform_live=0`；`pm suspendlist` → 列出 `gpu/dpu/usbnet/usbcon/awdl/ufs`；`pm suspend dryrun` → 走 prepare/off→on 逆序但 `enter_platform_sleep` 返回 0（fake sleep），确认无驱动报错。
 6. 采集调优前/后前置一致状态（AGENTS 第 5 条）：`python3 scripts/daily_workload.py diff <base> <curr> --strict`，核对 `gpu_dcvs / gpu_ifpc / ddr_auto / freq_gov` 与窗口时长一致。
 7. 逐项 A/B（每轮只动一个变量，E3 单变量干预）：
    - 调度：boot `opd2515_amp_mode=0 opd2515_bg_no_prime=0` vs 默认，观察 Prime 上 UT/BG 分布与负载/发热。
@@ -111,18 +114,18 @@
 ## 5. 已知遗留与风险
 
 - **`opd-ss3-en` 疑不存在**：全仓 boot-arg 检索无此参数，SS3 仅 stub；`lpm idle` 的 SS3 计数预期恒 0。**`待真机核对`（很可能是“未实现”，不是“默认关”）**。
-- **睡眠 sequencer 空挂**：GPU/DPU/UFS 等**没有一处调用 `opd2515_power_register`**，`gSeq.n=0`。所谓“三驱动适配”目前只在**优先级带定义**层面存在，未接入 sequencer；`opd-sleep-en=1` 现阶段只能 dry-run，**不得据此宣称已实现真睡眠或省电**。
+- **真 s2idle 仍未实现、未实测**：六个驱动（`gpu/dpu/usbnet/usbcon/awdl/ufs`）已注册进 sequencer，off/on 顺序与 UFS-Hibern8-before-DDR-drop 已接线（patch 0045/0046），但 `enter_platform_sleep` 是返回 0 的 STUB、`platform_live=0`；`opd-sleep-en=1` 现只 fake-sleep。**不得据“驱动已接线”宣称已实现真睡眠或省电**，CX 塌缩/DDR 自刷新的真实驻留率尚未在 OPD2515 上取证。
 - **SMEM `sleep_stats` 槽位未证实**：`lpm sleepstats` items 605..631 的 SM8845P/canoe 占用是命令路径先行，数值含义 **`待真机核对`**。
 - **Forensics SDAM 跨复位值未证实**：cells `0xac/0xb0/0xb4` 上电保留性、复位前后差值 **`待真机核对`**。
 - **主动调频数值待实测**：governor `408ms` 迟滞、同 OPP 跳写命中、UI floor `5%` 阈值的真实功耗收益，本轮仅静态核对，**未做 E2/E3**；作为根因/收益结论前需按 `opd2515-rca` 补实机 A/B 会计闭合（≥80%）。
 - **#48 解耦提醒**：`OPDAudioSpinGuard`（PR #69）修的是 `audiomxd` 自旋；在无真睡眠时清理 power assertion 收益 ≈ 0，属未来 `opd-sleep-en=1` 门控项，归 worker D 的 `Opd2515Suspend.*`。
-- **跨 worker CI 阻塞（非本手册、本 worker 不改）**：`scripts/check_pr_hygiene.py --base origin/main --head HEAD` 报 1 ERROR —— `tests/suspend_host_test.cpp` 未在 `scripts/preflight_audit.py` 登记。属 worker D 的测试登记，需转总指挥协调，**勿在本任务内擅自改 `preflight_audit.py` 或 D 文件**。
+- **跨 worker 单测登记（已在合并中消解）**：先前 `check_pr_hygiene` 报的 `tests/suspend_host_test.cpp` 未登记 ERROR，已由 `scripts/preflight_audit.py` 补齐九套主机单测（power/lpm/suspend/ufs_suspend/net_suspend/sleep_forensics/platform_sleep/btn_pace/sched_amp）消解；本轮 `check_pr_hygiene` = **0 error / 5 warning**、Gate C = **75 passed / 1 skipped (librime) 全绿**。`preflight_audit.py` 属高风险路径（hygiene 已 WARN），合入前仍需 maintainer 复核。
 
 ---
 
 ### 溯源（本手册事实来自）
 - `board/opd2515/board.toml:234(usbcon=1),250(opd-stage7=2),254(opd-fastchg=61)`
-- `board/opd2515/patches/xnu/0014-opd2515-psci-cpu-idle.patch`、`0033-opd2515-arm64-amp-edge-scheduler.patch`、`0043-opd2515-sched-bg-no-prime-sysctl.patch`、`0044-opd2515-usbcon-screen-off-pacing.patch`
-- `board/opd2515/package/`: `Opd2515ThermalPower.cpp`、`Opd2515PowerProto.h`、`Opd2515Lpm.cpp/LpmProto.h`、`Opd2515GpuProbe.cpp`、`Opd2515Buttons.cpp`、`Opd2515TouchHid.cpp`、`Opd2515UsbNet.cpp`、`Opd2515SchedProto.h`、`Opd2515Suspend.*`、`Opd2515SuspendProto.h`、`Opd2515PowerContract.h`、`Opd2515SleepForensics.*`、`Opd2515Rtc.cpp`
+- `board/opd2515/patches/xnu/0014-opd2515-psci-cpu-idle.patch`、`0033-opd2515-arm64-amp-edge-scheduler.patch`、`0043-opd2515-sched-bg-no-prime-sysctl.patch`、`0044-opd2515-usbcon-screen-off-pacing.patch`、`0045-opd2515-ufs-s2idle-gate.patch`、`0046-opd2515-usbcon-s2idle-gate.patch`
+- `board/opd2515/package/`: `Opd2515ThermalPower.cpp`、`Opd2515PowerProto.h`、`Opd2515Lpm.cpp/LpmProto.h`、`Opd2515GpuProbe.cpp`、`Opd2515Buttons.cpp`、`Opd2515TouchHid.cpp`、`Opd2515UsbNet.cpp`、`Opd2515SchedProto.h`、`Opd2515Suspend.*`、`Opd2515SuspendProto.h`、`Opd2515PowerContract.h`、`Opd2515SleepForensics.*`、`Opd2515Rtc.cpp`；合并通道新入 `Opd2515PlatformSleep.*` 与 sequencer 注册方 `Opd2515DpuProbe.cpp:1357`、`Opd2515UfsBlockStorage.cpp:254`、`Opd2515WifiAwdl.cpp:541`、`Opd2515GpuProbe.cpp:3055`、`Opd2515UsbNet.cpp:252`、`Opd2515Suspend.cpp:106`
 - `tests/`: `sched_amp_host_test.cpp`、`power_host_test.cpp`、`btn_pace_host_test.cpp`、`sleep_forensics_host_test.cpp`
 - 关联：`docs/orchestration/assertion-cleanup-48.md`、`docs/orchestration/power-survey.md`、`docs/LESSONS_LEARNED.md`（L-07/L-12/L-17/L-18/L-19/L-20）
