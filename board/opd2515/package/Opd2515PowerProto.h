@@ -662,7 +662,20 @@ struct ThermalDomainCap {
 // ============================================================================
 // 6. Stage 7B.2 CPU Dynamic Governor (12 ms tick + UI Floor + 3.80 GHz Boost)
 // ============================================================================
-constexpr uint32_t kCpuGovQuietTicks = 7u; // 7 x 12 ms = 84 ms (>= 80 ms quiet hold before downshift)
+// Asymmetric DVFS (onepluspad 500 µs up / 5 ms down ≈ 1:10 spirit):
+//   - Rise stays 1-tick / kThermalRiseMaxStep=2 (12 ms), so UI/launch still snaps up.
+//   - Downshift quiet-hold is ~400 ms so idle OPP hunting does not doorbell SCMI every tick.
+constexpr uint32_t kCpuGovTickMs        = 12u;
+constexpr uint32_t kCpuGovQuietMs       = 400u;
+constexpr uint32_t kCpuGovQuietTicks    = (kCpuGovQuietMs + kCpuGovTickMs - 1u) / kCpuGovTickMs; // 34 x 12 ms = 408 ms
+constexpr uint32_t kCpuGovFloorBusyPm   = 50u; // 5.0% — UI/yield floor only on domains with load
+static_assert(kCpuGovQuietTicks <= 255u, "CpuGovDomainState.quietTicks is uint8_t");
+static_assert(kCpuGovQuietTicks == 34u, "400 ms @ 12 ms tick ceilings to 34 ticks (408 ms)");
+
+inline bool cpuGovDomainHasLoad(uint32_t busyPm) {
+    return busyPm >= kCpuGovFloorBusyPm;
+}
+
 struct CpuGovConfig {
     uint32_t headroomPct;         // default 125 (%) [active/touch 145%]
     uint32_t uiFloorIdx;          // UI touch/swap floor level index
@@ -742,9 +755,11 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
         next = lim; // full burst into 3.80 GHz boost tier
     }
 
-    // UI Floor Boost (touch / display swap / HID key) OR heavy burst launch floor (>=75% busy),
-    // yielding under thermal pressure. Eliminates the 384 MHz -> 2.19 GHz multi-tick cold-start lag.
-    if ((uiActive || (!smooth && busyPm >= 750u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
+    // UI Floor / yield floor (touch / swap / HID) OR heavy burst launch floor (>=75% busy).
+    // Floor is domain-local: an idle Prime cluster (cpu6-7, no FG work, busy < 5%) must not be
+    // yanked to >=1.651 GHz by a global touch/HID event that only woke Perf (cpu0-5).
+    const bool domainFloor = (uiActive && cpuGovDomainHasLoad(busyPm)) || (!smooth && busyPm >= 750u);
+    if (domainFloor && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
         uint32_t f = (cfg.uiFloorIdx < lim) ? cfg.uiFloorIdx : lim;
         if (pressure == 1u && f > cfg.yieldFloorIdx) f = cfg.yieldFloorIdx;
         if (next < f) {
@@ -765,7 +780,8 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
         next = curIdx + kThermalRiseMaxStep;
     }
 
-    // Immediate drop if ceiling fell below current level; otherwise require 7 quiet ticks (84 ms >= 80 ms)
+    // Immediate drop if ceiling fell below current level; otherwise require quiet hold
+    // (34 x 12 ms = 408 ms). Rise is still 1 tick — asymmetric vs downshift.
     if (next < curIdx && curIdx > lim) {
         st.quietTicks = 0u;
     } else if (next < curIdx && ++st.quietTicks < kCpuGovQuietTicks) {

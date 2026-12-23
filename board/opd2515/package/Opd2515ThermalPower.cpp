@@ -4,12 +4,13 @@
 //     8.8" OPD2515 shell-temperature gears, IOPMrootDomain thermal pressure warning,
 //     and hard emergency overtemp shutdown (Die >= 120 C x 8 ticks / 96 ms or Battery >= 70 C x 2).
 //   - Stage 7B.1/7B.2: SCMI 0x13 Perf/Prime discovery, FastChannel writes (pdp0/pdp1 TX),
-//     12 ms dynamic CPU governor with UI Floor Boost & 3.80 GHz Prime Boost (DEFAULT OFF at boot).
+//     12 ms dynamic CPU governor with loaded-domain UI Floor Boost & 3.80 GHz Prime Boost.
+//     Default ON after 75 s settle (former `opd-stage7=2`). Rollback: `opd-stage7=0` or `opd-stage7-off=1`.
 //   - Unified `sys snap` atomic telemetry line.
 //
 // Safety invariants:
 //   - NEVER writes to RX block 0x17610000 or performs 64-bit RMW; strictly ISV=1 32-bit ldr/str.
-//   - Governor & active thermal throttling default OFF at boot (hot-toggle first via `freq gov on` / `thermal gov on`).
+//   - Governor / GPU DCVS / IFPC / C4 idle default ON after 75 s; `opd-stage7-off=1` restores Hot-Toggle OFF.
 //   - Gate A compliant: all functions strictly <= 512 B stack frame, zero weak imports.
 
 #include <IOKit/IODeviceMemory.h>
@@ -432,17 +433,24 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
     const uint32_t chanOff = static_cast<uint32_t>(ds.fcSet.chanAddr & 0xfffULL);
     const uint32_t dbOff   = static_cast<uint32_t>(ds.fcSet.dbAddr & 0xfffULL);
     const uint32_t lvlVal  = ds.levels[idx].level;
+    const uint32_t khz     = ds.levels[idx].khz;
+    // Skip redundant FastChannel doorbell when the target equals the last issued value.
+    // onepluspad-class skip: same OPP re-issue was the bulk of idle SCMI traffic.
+    if (ds.curLevel == lvlVal && ds.curKhz == khz) {
+        return true;
+    }
     mmioWr32(base, chanOff, lvlVal);
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(base, dbOff, static_cast<uint32_t>(ds.fcSet.dbSet));
     __asm__ volatile("dsb sy" ::: "memory");
     ds.curLevel = lvlVal;
-    ds.curKhz   = ds.levels[idx].khz;
+    ds.curKhz   = khz;
     return true;
 }
 
 // ============================================================================
-// 3. Stage 7A.3 Thermal Protection + Stage 7B.2 CPU Governor (DEFAULT OFF!)
+// 3. Stage 7A.3 Thermal Protection + Stage 7B.2 CPU Governor
+//    (default ON after 75 s settle; `opd-stage7-off=1` restores Hot-Toggle OFF)
 // ============================================================================
 struct Stage7GovState {
     volatile uint32_t runRequested;  // 1 = governor thread should run
@@ -1108,14 +1116,19 @@ static void govTickOnce() {
                                      !(allCoreHot && __atomic_load_n(&gMcHotCapKhz[1], __ATOMIC_ACQUIRE) > 0u);
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                 thermOn ? gGov.tcap[d].effectiveCeiling() : gScmi.dom[d].topSustainedIdx, pacedOff);
+            // UI floor is per-domain: idle Prime (cpu6-7) must not ride a Perf-side touch event.
+            const bool domainUi = uiActive && cpuGovDomainHasLoad(busiest[d]);
             const uint32_t prev  = gGov.dom[d].curIdx;
             const uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                               gGov.cfg[d], gGov.dom[d],
                                               busiest[d], domTemp[d], tceil, effShellCap,
-                                              p, uiActive, gGov.shutdown.latchedReason != 0u);
-            if (next != prev) {
+                                              p, domainUi, gGov.shutdown.latchedReason != 0u);
+            if (next >= gScmi.dom[d].numLevels) continue;
+            const uint32_t wantKhz = gScmi.dom[d].levels[next].khz;
+            const uint32_t wantLvl = gScmi.dom[d].levels[next].level;
+            if (next != prev || gScmi.dom[d].curLevel != wantLvl || gScmi.dom[d].curKhz != wantKhz) {
                 if (scmiFastSet(d, next)) {
-                    __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gGov.curMhz[d], (wantKhz + 500u) / 1000u, __ATOMIC_RELEASE);
                 }
             }
         }
@@ -2332,14 +2345,19 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     return parseStage7Cmd(arg);
 }
 
-// Stage 7D.4: Optional Release/Auto boot-arg (`opd-stage7=1|2` or `opd-release=1`).
-// Strictly OFF when boot-arg is absent (preserves Hot-Toggle Default OFF bring-up invariant!).
+// Stage 7D.4: Default is former `opd-stage7=2` (governor + GPU DCVS + IFPC + C4).
+// Rollback to Hot-Toggle default OFF: `opd-stage7=0` or `opd-stage7-off=1`.
+// 75 s settle is kept (not shortened to 30 s): WindowServer/login + GPU HFI/IFPC
+// handshake + USB console/net still complete in the 30-60 s window; enabling C4 at
+// 30 s races the SM8845 inbound-transfer quirk (USB host forces WFI) and IFPC
+// before GMU FEATURE_CTRL is live. No E2/E3 evidence that 30 s is safe.
 static uint32_t gStage7BootLevel = 0u;
+static constexpr uint32_t kStage7AutoEnableMs = 75000u; // 75 s settle; do not cut to 30 s
 static void stage7AutoEnableThread(void *, wait_result_t) {
-    // Wait 75s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
-    IOSleep(75000);
+    IOSleep(kStage7AutoEnableMs);
     const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
-    sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
+    sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy (gov/dcvs/ifpc/c4 after %ums)...\r\n",
+                         lvl, kStage7AutoEnableMs);
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
     (void)ensureGovThreadStarted();
@@ -2363,8 +2381,10 @@ extern "C" void opd2515_thermal_power_init(void) {
     sInit = true;
     gScmi.lock = IOLockAlloc();
     gDdr.voteLock = IOLockAlloc();
-    gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
+    gGov.turboOn = 1u; // Prime boost armed; governor thread starts with default Stage 7 auto-enable
     gGov.ntcShellOn = 1u; // Wave 3B T3.1: prefer physical board/OLED NTCs by default (never clobbered by govInitDomains)
+    // bgCapOn=1 is a no-op until the governor thread is running (govTickBgCap lives in govTickOnce).
+    // Default Stage 7 auto-enable sets freqGovOn=1 and ensureGovThreadStarted(), so this path stays live.
     gGov.bgCapOn = 1u;    // Wave 4B T4.3: cap Perf (d0) during pure BG QoS work (hot-toggle `freq bgcap off|on`)
     gGov.bgCapKhz = BgCapConfig{}.capKhz;
     gGov.bgCapIncludeUt = 0u;
@@ -2377,10 +2397,16 @@ extern "C" void opd2515_thermal_power_init(void) {
     gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
     sm8845_usbcon_register_cmd(parseStage7Cmd);
 
-    uint32_t s7 = 0u, rel = 0u;
+    uint32_t s7 = 2u; // default = former opd-stage7=2 (gov + DCVS + IFPC + C4)
+    uint32_t s7off = 0u, rel = 0u;
     (void)PE_parse_boot_argn("opd-stage7", &s7, sizeof(s7));
+    (void)PE_parse_boot_argn("opd-stage7-off", &s7off, sizeof(s7off));
     (void)PE_parse_boot_argn("opd-release", &rel, sizeof(rel));
-    if (rel != 0u && s7 == 0u) s7 = 2u;
+    if (s7off != 0u) {
+        s7 = 0u; // explicit rollback to Hot-Toggle default OFF
+    } else if (rel != 0u && s7 == 0u) {
+        s7 = 2u;
+    }
     if (s7 != 0u) {
         __atomic_store_n(&gStage7BootLevel, s7, __ATOMIC_RELEASE);
         thread_t th = nullptr;
