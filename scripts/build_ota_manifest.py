@@ -218,6 +218,7 @@ def build_compliant_ota_release(
     signing_key_path: Path,
     kernel_args: str = "",
     team_id: str = "NCZGHKR266",
+    installer: dict[str, object] | None = None,
 ) -> tuple[Path, Path, str]:
     assert mode in ("oss-only", "source-build")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -318,6 +319,8 @@ def build_compliant_ota_release(
     }
     if source_build_obj is not None:
         manifest["source_build"] = source_build_obj
+    if installer is not None:
+        manifest["installer"] = installer
 
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     manifest_path = out_dir / "manifest.json"
@@ -349,6 +352,7 @@ def build_ota_release(
     signing_key_path: Path,
     pack_opdpkg: bool,
     team_id: str = "NCZGHKR266",
+    installer: dict[str, object] | None = None,
 ) -> tuple[Path, Path, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = load_ed25519_seed(signing_key_path)
@@ -456,6 +460,8 @@ def build_ota_release(
             "components": comp_entries,
             "companions": companion_entries,
         }
+        if installer is not None:
+            manifest["installer"] = installer
 
         manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         manifest_path = out_dir / "manifest.json"
@@ -510,7 +516,33 @@ def main() -> int:
     ap.add_argument("--key", type=Path, default=None, help="Offline Ed25519 private key path (never committed)")
     ap.add_argument("--out", type=Path, required=True, help="Output directory for OTA assets")
     ap.add_argument("--pack-opdpkg", action="store_true", help="Emit private local offline opd2515-<release>.opdpkg archive (local-offline-bootimg only)")
+    ap.add_argument(
+        "--installer-img",
+        type=Path,
+        default=None,
+        help="Optional installer.img for ESP self-update metadata (requires --installer-version).",
+    )
+    ap.add_argument(
+        "--installer-version",
+        default=None,
+        help="Installer image version string paired with --installer-img.",
+    )
     args = ap.parse_args()
+
+    has_installer_img = args.installer_img is not None
+    has_installer_version = args.installer_version is not None
+    if has_installer_img ^ has_installer_version:
+        ap.error("--installer-img and --installer-version must be specified together")
+    installer_obj: dict[str, object] | None = None
+    if has_installer_img:
+        if not args.installer_img.is_file():
+            ap.error(f"--installer-img not found: {args.installer_img}")
+        installer_obj = {
+            "version": str(args.installer_version),
+            "sha256": sha256_file(args.installer_img),
+            "size_bytes": int(args.installer_img.stat().st_size),
+            "min_proto": 1,
+        }
 
     mode = args.mode
     if mode is None:
@@ -556,6 +588,7 @@ def main() -> int:
             companions=comp_specs,
             signing_key_path=key_path,
             kernel_args=args.kernel_args,
+            installer=installer_obj,
         )
     else:
         if args.boot_img is None:
@@ -578,6 +611,7 @@ def main() -> int:
             companions=comp_specs,
             signing_key_path=key_path,
             pack_opdpkg=args.pack_opdpkg,
+            installer=installer_obj,
         )
     print(f"OK: Signed OTA manifest ({mode}) -> {m_path}")
     print(f"    Signature          -> {s_path}")

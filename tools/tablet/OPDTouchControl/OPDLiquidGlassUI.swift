@@ -594,6 +594,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         geteuid() < 500
     }
 
+    private func scheduleOnboardingBackgroundTasks() {
+        OPDOnboardingFirmwareImport.install()
+        DispatchQueue.global(qos: .utility).async {
+            OPDOnboardingBackgroundTasks.runAll()
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let kbd = OPDKeyboardController(bridge: store.bridge)
         let focus = OPDFocusMonitor(keyboard: kbd, bridge: store.bridge)
@@ -843,6 +850,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
+        scheduleOnboardingBackgroundTasks()
 
         if OPDOnboardingWindowController.shouldAutoPresentNow(isLoginWindow: Self.isLoginWindowSession) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
