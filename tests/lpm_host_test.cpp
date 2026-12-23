@@ -71,9 +71,75 @@ static void testDdrFloorsAnd4cc() {
     CHECK(qtimerTicksToMs(19200000ULL) == 1000ULL);
 }
 
+static void testSmemSleepStatsCodec() {
+    CHECK(kSmemSleepStatsBytes == 32u);
+    CHECK(kSmemSleepStatsSlotCount >= 6u);
+    CHECK(kSmemSleepStatsApssIndex == 0u);
+    CHECK(kSmemSleepStatsSlots[0].item == kSmemSleepItemApss);
+    CHECK(kSmemSleepStatsSlots[0].global == 1u);
+    CHECK(kSmemSleepItemModem == 605u);
+    CHECK(kSmemSleepItemApss == 631u);
+    CHECK(kSmemSleepStatsSlots[1].item == 605u && kSmemSleepStatsSlots[1].pid == 1u);
+    CHECK(kSmemSleepStatsSlots[4].item == 605u && kSmemSleepStatsSlots[4].pid == 13u); // wpss
+    CHECK(kSmemPhys == 0x81d00000ULL && kSmemSize == 0x200000u);
+
+    uint8_t raw[32];
+    SmemSleepStats src = {};
+    src.version = 1u;
+    src.count = 12u;
+    src.lastEnteredAt = 19200000ULL * 5ULL;   // 5 s
+    src.lastExitedAt  = 19200000ULL * 8ULL;   // 8 s
+    src.accumulated   = 19200000ULL * 3ULL;   // 3 s
+    smemSleepStatsEncode(raw, src);
+
+    SmemSleepStats dst = {};
+    CHECK(!smemSleepStatsDecode(raw, 31u, &dst));
+    CHECK(!smemSleepStatsDecode(nullptr, 32u, &dst));
+    CHECK(smemSleepStatsDecode(raw, 32u, &dst));
+    CHECK(dst.version == 1u && dst.count == 12u);
+    CHECK(dst.lastEnteredAt == src.lastEnteredAt);
+    CHECK(dst.lastExitedAt == src.lastExitedAt);
+    CHECK(dst.accumulated == src.accumulated);
+    CHECK(!smemSleepStatsInSleep(dst));
+    CHECK(smemSleepStatsLastDurTicks(dst) == 19200000ULL * 3ULL);
+    CHECK(qtimerTicksToMs(smemSleepStatsLastDurTicks(dst)) == 3000ULL);
+    CHECK(smemSleepStatsAccumAdjusted(dst, 19200000ULL * 100ULL) == src.accumulated);
+
+    // Currently asleep: last_entered > last_exited; Linux adds (now - entered) to accum.
+    src.lastEnteredAt = 19200000ULL * 10ULL;
+    src.lastExitedAt  = 19200000ULL * 8ULL;
+    smemSleepStatsEncode(raw, src);
+    CHECK(smemSleepStatsDecode(raw, 32u, &dst));
+    CHECK(smemSleepStatsInSleep(dst));
+    CHECK(smemSleepStatsLastDurTicks(dst) == 0ULL);
+    const uint64_t now = 19200000ULL * 12ULL;
+    CHECK(smemSleepStatsAccumAdjusted(dst, now) == src.accumulated + 19200000ULL * 2ULL);
+    CHECK(qtimerTicksToMs(smemSleepStatsAccumAdjusted(dst, now) - src.accumulated) == 2000ULL);
+
+    // 4cc stat_type (MMIO-style) still decodes at the same offsets.
+    src.version = 0x64736f61u; // 'aosd' LE
+    smemSleepStatsEncode(raw, src);
+    CHECK(smemSleepStatsDecode(raw, 32u, &dst));
+    CHECK(dst.version == 0x64736f61u);
+    CHECK(isPrintable4cc(dst.version));
+
+    SmemSleepStats prev = dst;
+    SmemSleepStatsDelta d0 = smemSleepStatsDiff(prev, dst);
+    CHECK(d0.advanced == 0u && d0.countDelta == 0 && d0.accumDelta == 0ULL);
+    dst.count = prev.count + 2u;
+    dst.accumulated = prev.accumulated + 19200ULL * 45ULL;
+    dst.lastEnteredAt = prev.lastEnteredAt + 1ULL;
+    SmemSleepStatsDelta d1 = smemSleepStatsDiff(prev, dst);
+    CHECK(d1.advanced == 1u && d1.countDelta == 2 && qtimerTicksToMs(d1.accumDelta) == 45ULL);
+
+    CHECK(smemSleepStatsSlotName(0u)[0] == 'a');
+    CHECK(smemSleepStatsSlotName(99u)[0] == 's');
+}
+
 int main() {
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
-    std::printf("lpm_host_test: ALL PASS (2/2 suites)\n");
+    testSmemSleepStatsCodec();
+    std::printf("lpm_host_test: ALL PASS (3/3 suites)\n");
     return 0;
 }

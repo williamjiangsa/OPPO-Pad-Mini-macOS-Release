@@ -296,3 +296,89 @@ constexpr uint32_t kDsiBlNormalMax     = 0x0dbbu; // 3515 (100% SDR)
 constexpr uint32_t kDsiBlHbmMax        = 0x0ffeu; // 4094 (HBM peak)
 
 } // namespace opd2515_disp
+
+// ============================================================================
+// s2idle kOff/kOn snapshots (host-testable restore rules).
+// Lives next to the display proto because a dedicated GPU proto is not in this
+// slice's allowed new-file set; GpuProbe.cpp and DpuProbe.cpp both #include this.
+// contract 0 = kOff, 1 = kOn (matches Opd2515PowerContract.h).
+// ============================================================================
+namespace opd2515_gpu_sus {
+
+struct Snap {
+    uint8_t  contract;  // 1=on at capture
+    uint8_t  ifpcWant;
+    uint8_t  minbwWant;
+    uint8_t  dcvsWant;
+    uint32_t opp;       // gCurGpuOpp at off(); 0 = unknown
+};
+
+inline int prepare(uint32_t issued, uint32_t retired, uint32_t inFlight) {
+    if (issued != retired) return -1;
+    if (inFlight != 0u) return -1;
+    return 0;
+}
+
+inline void capture(Snap &s, uint8_t ifpcWant, uint8_t minbwWant, uint8_t dcvsWant, uint32_t opp) {
+    if (s.contract == 0u) return; // already holding a pre-off snapshot
+    s.ifpcWant  = ifpcWant ? 1u : 0u;
+    s.minbwWant = minbwWant ? 1u : 0u;
+    s.dcvsWant  = dcvsWant ? 1u : 0u;
+    s.opp       = opp;
+}
+
+// 1 = caller must stop DCVS/IFPC ticks and vote OPP1+MINBW. 0 = already off.
+inline int beginOff(Snap &s) {
+    if (s.contract == 0u) return 0;
+    s.contract = 0u;
+    return 1;
+}
+
+// 1 = restore *Want from the snapshot (not blindly enable). 0 = off() never ran.
+inline int beginOn(Snap &s, uint8_t &ifpcWant, uint8_t &minbwWant, uint8_t &dcvsWant, uint32_t &opp) {
+    if (s.contract != 0u) return 0;
+    ifpcWant  = s.ifpcWant;
+    minbwWant = s.minbwWant;
+    dcvsWant  = s.dcvsWant;
+    opp       = s.opp;
+    s.contract = 1u;
+    return 1;
+}
+
+} // namespace opd2515_gpu_sus
+
+namespace opd2515_disp_sus {
+
+enum Action : uint8_t {
+    kNop        = 0, // already in the requested contract, or keep screen-off
+    kSleepIn    = 1, // DCS 0x28/0x10 + ULPS (existing panel_sleep)
+    kEnsureUlps = 2, // already DCS-asleep; deepen with DSI lane ULPS only
+    kWakeOut    = 3, // DCS 0x11/0x29 restore (only if we put it to sleep)
+};
+
+struct Snap {
+    uint8_t contract;       // 1=on
+    uint8_t panelWasAsleep; // screen-off already did DCS sleep
+    uint8_t ulpsWasActive;
+    uint8_t blPct;
+};
+
+inline Action beginOff(Snap &s, uint8_t nowAsleep, uint8_t nowUlps, uint8_t blPct) {
+    if (s.contract == 0u) return kNop;
+    s.panelWasAsleep = nowAsleep ? 1u : 0u;
+    s.ulpsWasActive  = nowUlps ? 1u : 0u;
+    s.blPct          = blPct;
+    s.contract       = 0u;
+    if (!nowAsleep) return kSleepIn;
+    if (!nowUlps) return kEnsureUlps;
+    return kNop;
+}
+
+inline Action beginOn(Snap &s) {
+    if (s.contract != 0u) return kNop;
+    s.contract = 1u;
+    if (s.panelWasAsleep) return kNop; // keep Buttons/screen-off sleep
+    return kWakeOut;
+}
+
+} // namespace opd2515_disp_sus

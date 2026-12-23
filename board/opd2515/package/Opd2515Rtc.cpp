@@ -29,6 +29,18 @@ void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(u
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 }
 
+// Optional phase B cross-reset forensics milestone hook. Opd2515SleepForensics.cpp
+// registers opd2515_forensics_mark() here once it has successfully claimed its SDAM span.
+// A registered pointer (rather than a direct call) keeps this translation unit free of
+// any link dependency on the forensics object: if it is not in the build the hook simply
+// stays null. Mach-O does not give plain __attribute__((weak)) undefined function refs
+// the "resolve to 0" behaviour that ELF does, so a hook is the portable form here.
+static void (* volatile gRtcForensicsMark)(uint32_t) = nullptr;
+
+extern "C" void opd2515_rtc_register_forensics_hook(void (*fn)(uint32_t)) {
+    __atomic_store_n(&gRtcForensicsMark, fn, __ATOMIC_RELEASE);
+}
+
 using namespace opd2515_aux;
 
 namespace {
@@ -252,6 +264,15 @@ int rtcClockRead(uint64_t *seconds) {
             gRtc.readOk++;
             *seconds = wall;
             rtcUnlock();
+            // Phase B forensics milestone: the kernel reached a stable PMK8550 clock read
+            // (IOKitInitializeTime, and again on every resume). Deliberately placed AFTER
+            // rtcUnlock() because the forensics writer re-acquires rtcLock() and rtcLock()
+            // is not recursive. The hook is only non-null once the forensics module has
+            // armed, so IOKitInitializeTime() never pays for the one-shot SDAM claim.
+            void (*fxMark)(uint32_t) = __atomic_load_n(&gRtcForensicsMark, __ATOMIC_ACQUIRE);
+            if (fxMark != nullptr) {
+                fxMark(0x08u /* opd2515_forensics::kStageRtcReady */);
+            }
             return 0;
         }
     }
@@ -377,9 +398,25 @@ extern "C" int opd2515_rtc_sync(uint64_t unixSec) {
 // Serialized, strictly whitelisted PMK8550 sdam@7100 accessors for Boot Guard
 // (offset 0xb8..0xbb, sharing rtcLock() so APID 583 never races with RTC 0xbc).
 // ============================================================================
+// Read whitelist for PPID 0x071. 0x48 (Android restart@48) and 0x44 (MEM_SIZE) are
+// read-only here; the sleep-forensics span 0xac/0xb0/0xb4 is read-write (see
+// opd2515_sdam71_write_u32_fx below and Opd2515SleepForensicsProto.h for the full
+// SDAM offset occupancy table).
+static inline bool sdamReadOffAllowed(uint8_t off) {
+    return off == 0x44u || off == 0x48u ||
+           off == 0xacu || off == 0xb0u || off == 0xb4u ||
+           off == 0xb8u || off == kSdamRtcOffCell;
+}
+
+// Write whitelist for PPID 0x071: strictly the three 4-byte sleep-forensics cells.
+// pon_hlos@1300 and every other PMIC peripheral stay unreachable from here.
+static inline bool sdamForensicsOffAllowed(uint8_t off) {
+    return off == 0xacu || off == 0xb0u || off == 0xb4u;
+}
+
 extern "C" int opd2515_sdam71_read_u32(uint8_t off, uint32_t *outVal,
                                        uint8_t *outSizeByte, uint8_t *outWrOk) {
-    if (!outVal || (off != 0xb8u && off != kSdamRtcOffCell)) return -1;
+    if (!outVal || !sdamReadOffAllowed(off)) return -1;
     rtcLock();
     const bool ok = ensureProbedLocked();
     if (outWrOk) *outWrOk = (ok && gRtc.sdamWrOk) ? 1u : 0u;
@@ -422,6 +459,66 @@ extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadbac
     }
     uint32_t rb = 0u;
     int rrc = (wrc == 0) ? obsRead(gRtc.sdamObsVa, 0xb8u, 4u, &rb) : -1;
+    rtcUnlock();
+    if (outReadback) *outReadback = rb;
+    if (wrc != 0 || rrc != 0 || rb != newVal) return -5;
+    return 0;
+}
+
+// Strictly READ-ONLY accessor for the PMK8550 rtc@6100 hardware seconds counter
+// (PPID 0x061, reg 0x48..0x4b, dual-read stabilised). Phase C platform sleep uses it as
+// a time reference that does NOT depend on the CPU timebase surviving CL5/SS3, so the
+// real slept duration can be cross-checked against mach_absolute_time().
+//
+// Deliberately does NOT go through rtcClockRead(): no wall-clock offset cell read, and
+// no kStageRtcReady forensics mark, so it is cheap enough to call at suspend entry/exit.
+// There is no alarm-programming counterpart: rtc@6100 reports chnl_owner ee=0x4, i.e.
+// the arbiter does NOT grant APPS EE0 a write channel for this peripheral, so a PMIC RTC
+// alarm cannot be armed from here at all (see Opd2515PlatformSleep.cpp watchdog note).
+extern "C" int opd2515_rtc_read_hw_seconds(uint32_t *outSec) {
+    if (!outSec) return -1;
+    rtcLock();
+    if (!ensureProbedLocked()) {
+        rtcUnlock();
+        return -2;
+    }
+    uint32_t sec = 0u;
+    const int rc = readRtcSecStableLocked(&sec, nullptr);
+    rtcUnlock();
+    if (rc != 0) return rc;
+    *outSec = sec;
+    return 0;
+}
+
+// Serialized, strictly whitelisted 4-byte LE write to the sleep-forensics cells
+// (0xac / 0xb0 / 0xb4 only) for Opd2515SleepForensics.cpp. Shares rtcLock() so APID 583
+// is never raced against the RTC cell at 0xbc or the Boot Guard cell at 0xb8.
+// MUST NOT be called with rtcLock() already held (rtcLock is a non-recursive spin lock).
+extern "C" int opd2515_sdam71_write_u32_fx(uint8_t off, uint32_t newVal, uint32_t *outReadback) {
+    if (!sdamForensicsOffAllowed(off)) return -6;
+    rtcLock();
+    if (!ensureProbedLocked() || !gRtc.sdamWrOk || !gRtc.sdamObsVa || !gRtc.sdamChnVa) {
+        rtcUnlock();
+        return -1;
+    }
+    uint32_t szWord = 0u;
+    if (obsRead(gRtc.sdamObsVa, 0x44u, 1u, &szWord) != 0 || (szWord & 0xffu) != 0x04u) {
+        rtcUnlock();
+        return -2;
+    }
+    mmioWr32(gRtc.sdamChnVa, 0x10u, newVal); // WDATA0
+    const uint32_t cmd = (static_cast<uint32_t>(off) << 4) | 3u; // EXT_WRITEL (0), bc=3 (4B)
+    mmioWr32(gRtc.sdamChnVa, 0x00u, cmd);
+    int wrc = -4;
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        const uint32_t st = mmioRd32(gRtc.sdamChnVa, 0x08u);
+        if (st & kStatusDone) {
+            wrc = (st == kStatusDone) ? 0 : -3;
+            break;
+        }
+    }
+    uint32_t rb = 0u;
+    int rrc = (wrc == 0) ? obsRead(gRtc.sdamObsVa, off, 4u, &rb) : -1;
     rtcUnlock();
     if (outReadback) *outReadback = rb;
     if (wrc != 0 || rrc != 0 || rb != newVal) return -5;
