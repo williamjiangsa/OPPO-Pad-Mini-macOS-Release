@@ -190,7 +190,20 @@ int proto_parse_in(const char *line, ui_in_msg_t *out)
         out->type = UI_IN_STEP_STATUS;
         cpy(out->step, sizeof(out->step), js(root, "step"));
         cpy(out->status, sizeof(out->status), js(root, "status"));
-        cpy(out->error, sizeof(out->error), js(root, "error"));
+        {
+            const cJSON *err = cJSON_GetObjectItemCaseSensitive(root, "error");
+            if (cJSON_IsObject(err)) {
+                const char *code = js(err, "code");
+                const char *msg = js(err, "message");
+                if (code && msg) {
+                    snprintf(out->error, sizeof(out->error), "%s: %s", code, msg);
+                } else {
+                    cpy(out->error, sizeof(out->error), msg ? msg : code);
+                }
+            } else {
+                cpy(out->error, sizeof(out->error), js(root, "error"));
+            }
+        }
         if (out->step[0] && !proto_valid_step_id(out->step)) {
             fprintf(stderr, "proto: step_status unknown step '%s'\n", out->step);
         }
@@ -245,6 +258,13 @@ int proto_parse_in(const char *line, ui_in_msg_t *out)
                 if (cJSON_IsString(it) && it->valuestring) {
                     cpy(out->options[i], sizeof(out->options[i]), it->valuestring);
                     i++;
+                } else if (cJSON_IsObject(it)) {
+                    const char *val = js(it, "value");
+                    if (!val) {
+                        val = js(it, "label");
+                    }
+                    cpy(out->options[i], sizeof(out->options[i]), val);
+                    i++;
                 }
             }
             out->option_count = i;
@@ -269,7 +289,15 @@ int proto_parse_in(const char *line, ui_in_msg_t *out)
         cpy(out->message, sizeof(out->message), js(root, "message"));
     } else if (strcmp(type, "done") == 0) {
         out->type = UI_IN_DONE;
-        cpy(out->reboot_target, sizeof(out->reboot_target), js(root, "reboot_target"));
+        {
+            const char *tgt = js(root, "reboot_target");
+            if (tgt && (strcmp(tgt, "macos") == 0 || strcmp(tgt, "android") == 0 ||
+                        strcmp(tgt, "installer") == 0 || strcmp(tgt, "none") == 0)) {
+                cpy(out->reboot_target, sizeof(out->reboot_target), tgt);
+            } else {
+                cpy(out->reboot_target, sizeof(out->reboot_target), tgt ? tgt : "macos");
+            }
+        }
     } else if (strcmp(type, "fatal") == 0) {
         out->type = UI_IN_FATAL;
         cpy(out->fatal_code, sizeof(out->fatal_code), js(root, "code"));

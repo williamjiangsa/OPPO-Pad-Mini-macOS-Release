@@ -65,7 +65,7 @@ REQUIRED_BY_TYPE: dict[str, tuple[str, ...]] = {
     "hello": ("type", "proto", "installer_version"),
     "step_list": ("type", "steps"),
     "step_status": ("type", "step", "status"),
-    "progress": ("type", "step", "stage", "message", "fraction"),
+    "progress": ("type", "step", "stage", "message", "fraction", "bytesDone", "bytesTotal"),
     "wifi_scan_result": ("type", "networks"),
     "ask": ("type", "id", "kind", "prompt"),
     "log": ("type", "level", "message"),
@@ -157,12 +157,11 @@ def _load_step_order(path: Path) -> list[str]:
 
 
 def _steps_declared_in_protocol_md(text: str) -> list[str]:
-    m = re.search(r"STEP_ORDER\s*=\s*\[([^\]]+)\]", text)
+    m = re.search(r"STEP_ORDER\s*=\s*[\[(]([^)\]]+)[\])]", text)
     if m:
         ids = [a or b for a, b in re.findall(r"'([^']+)'|\"([^\"]+)\"", m.group(1))]
         if ids:
             return ids
-    # Ordered first hits of canonical ids (and self-image alias) in backticks or table cells.
     found: list[str] = []
     seen: set[str] = set()
     for raw in re.findall(r"`([A-Za-z0-9_-]+)`", text):

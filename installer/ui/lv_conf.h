@@ -1,4 +1,5 @@
-﻿/**
+﻿/* SPDX-License-Identifier: MIT */ /* LVGL 9 config template; project files remain BSD-2-Clause-Patent */
+/**
  * @file lv_conf.h
  * Configuration file for v9.2.2
  */

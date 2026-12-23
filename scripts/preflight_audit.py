@@ -1140,7 +1140,10 @@ def gate_c_host_unit_test(
     if run_portable and installer_build_manifest_test.is_file():
         build_watched = [
             *sorted((ROOT / "installer/build").glob("*.py")),
+            ROOT / "installer/build/initramfs/manifest.txt",
+            ROOT / "installer/build/installer-build",
             *sorted((ROOT / "installer/pins").glob("*")),
+            ROOT / "scripts/firmware_pins.py",
         ]
         jobs.append(
             lambda w=build_watched: _run_workspace_unittest(

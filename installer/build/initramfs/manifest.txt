@@ -1,0 +1,12 @@
+# dest-in-initramfs<TAB/spaces>repo-relative-source
+# Backend helpers (must match installer/backend subprocess/import set).
+/opt/scripts/build_shngroot.py          scripts/build_shngroot.py
+/opt/scripts/firmware_pins.py           scripts/firmware_pins.py
+/opt/scripts/prepare_esp_upgrade.py     scripts/prepare_esp_upgrade.py
+/opt/scripts/patch_bootimg_args.py      scripts/patch_bootimg_args.py
+/opt/scripts/extract_esp_kit.py         scripts/extract_esp_kit.py
+/opt/scripts/pack_sensors_registry.py   scripts/pack_sensors_registry.py
+# Installer backend + protocol (copied as trees).
+/usr/lib/installer/backend/             installer/backend/
+/usr/lib/installer/proto/               installer/proto/
+# UI binary is packed by the userspace/pack stages, not from this tree.
