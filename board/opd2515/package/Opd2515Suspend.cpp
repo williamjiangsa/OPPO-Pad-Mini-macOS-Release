@@ -14,6 +14,7 @@
 #include "Opd2515Suspend.h"
 #include "Opd2515SuspendProto.h"
 #include "Opd2515NetProto.h"
+#include "Opd2515PlatformSleep.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -331,6 +332,7 @@ extern "C" void opd2515_suspend_init(void) {
         gInited = true;
         sm8845_usbcon_printf("[pm] suspend init opd-sleep-en=%u platform_live=0 (lazy registry live)\r\n",
                              __atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE));
+        opd2515_platform_sleep_init();
         registerConsoleContract();
     }
     if (!gWork) gWork = thread_call_allocate(onWork, nullptr);

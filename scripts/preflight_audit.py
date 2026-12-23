@@ -67,6 +67,9 @@ DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 SUSPEND_HOST_TEST_CPP = ROOT / "tests/suspend_host_test.cpp"
 SLEEP_FORENSICS_HOST_TEST_CPP = ROOT / "tests/sleep_forensics_host_test.cpp"
+UFS_SUSPEND_HOST_TEST_CPP = ROOT / "tests/ufs_suspend_host_test.cpp"
+PLATFORM_SLEEP_HOST_TEST_CPP = ROOT / "tests/platform_sleep_host_test.cpp"
+NET_SUSPEND_HOST_TEST_CPP = ROOT / "tests/net_suspend_host_test.cpp"
 BTN_PACE_HOST_TEST_CPP = ROOT / "tests/btn_pace_host_test.cpp"
 SCHED_AMP_HOST_TEST_CPP = ROOT / "tests/sched_amp_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
@@ -620,6 +623,9 @@ def gate_c_host_unit_test(
         ("lpm_host_test", LPM_HOST_TEST_CPP),
         ("suspend_host_test", SUSPEND_HOST_TEST_CPP),
         ("sleep_forensics_host_test", SLEEP_FORENSICS_HOST_TEST_CPP),
+        ("ufs_suspend_host_test", UFS_SUSPEND_HOST_TEST_CPP),
+        ("platform_sleep_host_test", PLATFORM_SLEEP_HOST_TEST_CPP),
+        ("net_suspend_host_test", NET_SUSPEND_HOST_TEST_CPP),
         ("btn_pace_host_test", BTN_PACE_HOST_TEST_CPP),
         ("sched_amp_host_test", SCHED_AMP_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
