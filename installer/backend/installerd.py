@@ -21,6 +21,7 @@ Standard library only (Python 3.11).
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -38,6 +39,7 @@ from proto.step_ids import (  # noqa: E402 - after the sys.path bootstrap above
     EXIT_FATAL,
     EXIT_OK,
     EXIT_USAGE,
+    REBOOT_TARGETS,
     SKIPPABLE_STEPS,
     STATUS_FAILED,
     STEP_ORDER,
@@ -46,6 +48,8 @@ from proto.step_ids import (  # noqa: E402 - after the sys.path bootstrap above
 )
 from backend.blockdev import BlockDevices  # noqa: E402
 from backend.frontend import Frontend, ProtocolError  # noqa: E402
+from backend.runner import CommandRunner  # noqa: E402
+from backend.settings import InstallerSettings  # noqa: E402
 from backend.state import StateError, StateStore  # noqa: E402
 from backend.stepcore import (  # noqa: E402
     Aborted,
@@ -66,6 +70,57 @@ DEFAULT_INSTALLER_VERSION = os.environ.get("OPD_INSTALLER_VERSION", "0.0.0-dev")
 
 #: Scratch directory inside the initramfs (tmpfs).
 DEFAULT_WORKDIR = "/tmp/installer"
+
+#: Where ``installer-prereqs.json`` is looked for when ``--settings`` does not
+#: name it: the staged initramfs copy first, then the repo checkout (dev/CI).
+PREREQS_CANDIDATES = (
+    "/usr/lib/installer/installer-prereqs.json",
+    "board/opd2515/configs/installer-prereqs.json",
+)
+
+
+class LogSink:
+    """Append every ``log`` line to a file, re-pointable once the ESP exists.
+
+    Before the ``esp`` step there is nowhere durable to write (by design), so
+    the sink starts detached and the ``esp`` step calls :meth:`set_path` after
+    the state migration; buffered lines are flushed at that moment so the ESP
+    copy of ``install.log`` starts from the very first message.
+    """
+
+    def __init__(self, path: Path | None = None, *, buffer_limit: int = 2000) -> None:
+        self.path: Path | None = None
+        self._buffer: list[str] = []
+        self._buffer_limit = buffer_limit
+        if path is not None:
+            self.set_path(path)
+
+    def set_path(self, path: Path | str) -> None:
+        self.path = Path(path)
+        pending, self._buffer = self._buffer, []
+        for line in pending:
+            self._append(line)
+
+    def __call__(self, level: str, message: str) -> None:
+        line = f"[{level}] {message}"
+        if self.path is None:
+            if len(self._buffer) < self._buffer_limit:
+                self._buffer.append(line)
+            return
+        self._append(line)
+
+    def _append(self, line: str) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError:
+            # install.log is diagnostics; never let it break the install.
+            pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -100,6 +155,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=STEP_ORDER,
         help="调试旁路：从该步骤开始执行，且不改写更早步骤已记录的状态",
+    )
+    parser.add_argument(
+        "--settings",
+        default=None,
+        metavar="FILE",
+        help="JSON 配置文件：工具路径、分区名、GitHub client_id、installer.img 来源等",
+    )
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="覆盖单个配置项（可重复），用于调试，例如 --set slot=next",
     )
     parser.add_argument(
         "--installer-version",
@@ -138,26 +206,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="打印步骤顺序与实现注册情况后退出（CI 冒烟用，不产生协议输出）",
     )
     return parser
-
-
-def _make_log_sink(esp_state: Path | None) -> Any:
-    """Append every log line to ``install.log`` next to the ESP state file."""
-    if esp_state is None:
-        return None
-    log_path = esp_state.parent / Path(ESP_LOG_RELPATH).name
-
-    def sink(level: str, message: str) -> None:
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(f"[{level}] {message}\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-        except OSError:
-            # install.log is diagnostics; never let it break the install.
-            pass
-
-    return sink
 
 
 def _install_ui_handlers(ui: Frontend, wifi: WifiManager, pending: dict[str, Any]) -> None:
@@ -223,6 +271,73 @@ def _make_failure_policy(ui: Frontend) -> Any:
     return policy
 
 
+def _build_settings(args: Any, simulate: bool) -> InstallerSettings:
+    """Layer: defaults <- --settings file <- --set overrides <- simulation."""
+    overrides: dict[str, Any] = {}
+    for item in args.set:
+        key, _, value = str(item).partition("=")
+        key = key.strip()
+        if not key or not _:
+            raise ValueError(f"--set 需要 KEY=VALUE 形式，收到 {item!r}")
+        overrides[key] = _coerce(value)
+    if simulate:
+        from backend.simulate import simulation_settings_overrides
+
+        base = simulation_settings_overrides(args.simulate_dev)
+        base.update(overrides)
+        overrides = base
+    settings = InstallerSettings.load(args.settings, overrides)
+    if not settings.prereqs_path:
+        for candidate in PREREQS_CANDIDATES:
+            if Path(candidate).is_file():
+                settings.prereqs_path = candidate
+                break
+    return settings
+
+
+def _coerce(value: str) -> Any:
+    """Parse a ``--set`` value as JSON when possible, else keep the string."""
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
+
+def _discover_esp_state(
+    blockdev: BlockDevices, runner: Any, settings: InstallerSettings
+) -> Path | None:
+    """Find an existing checkpoint on the ESP when ``--esp-state`` was not given.
+
+    This is what makes the resident installer work without a computer: booting
+    ``installer.img`` off the ESP must resume (or re-run) using the checkpoint
+    that is already there, with no flags to remember.  Mounting p17 is
+    idempotent and non-destructive; if there is no ESP yet (a first install)
+    this is a no-op.
+    """
+    device = blockdev.try_resolve(settings.esp_partname)
+    if device is None:
+        return None
+    mount_point = Path(settings.esp_mount)
+    candidate = StateStore.esp_state_path(mount_point)
+    if not candidate.is_file():
+        result = runner.mount(device, mount_point, "vfat", ("rw", "noatime"))
+        if not result.ok:
+            return None
+    return candidate if candidate.is_file() else None
+
+
+def _reboot_target(store: StateStore) -> str:
+    """Use the target the ``boot`` step recorded, defaulting to ``macos``.
+
+    (The protocol enum is ``macos`` / ``android`` / ``installer`` / ``none``;
+    "reboot into the UniXNU menu, whose default entry is macOS" is exactly what
+    ``macos`` means in ``installer/proto/PROTOCOL.md`` section 2.8.)
+    """
+    detail = (store.step("boot") or {}).get("detail") or {}
+    target = detail.get("reboot_target")
+    return str(target) if target in REBOOT_TARGETS else "macos"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -235,10 +350,20 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     esp_state = Path(args.esp_state) if args.esp_state else None
+    simulate = bool(args.simulate_dev)
 
     # --- assembly (failures here precede `hello`, so stdout stays clean) ---
     try:
-        ui = Frontend.from_spec(args.frontend, log_sink=_make_log_sink(esp_state))
+        settings = _build_settings(args, simulate)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"installerd: 配置装配失败: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    log_sink = LogSink(
+        esp_state.parent / Path(ESP_LOG_RELPATH).name if esp_state is not None else None
+    )
+    try:
+        ui = Frontend.from_spec(args.frontend, log_sink=log_sink)
     except ProtocolError as exc:
         print(f"installerd: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -249,9 +374,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"installerd: 无法创建工作目录 {args.workdir}: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    simulate = bool(args.simulate_dev)
     blockdev = BlockDevices(simulate_dir=args.simulate_dev)
-    wifi = WifiManager(args.iface, simulate=simulate, log=lambda lvl, msg: ui.log(lvl, msg))
+    log_to_ui = lambda level, message: ui.log(level, message)  # noqa: E731
+    if simulate:
+        from backend.simulate import SimulatedRunner
+
+        runner: Any = SimulatedRunner(args.simulate_dev, log=log_to_ui)
+    else:
+        runner = CommandRunner(log_to_ui, mcopy=settings.mcopy, mtype=settings.mtype)
+    wifi = WifiManager(args.iface, simulate=simulate, log=log_to_ui)
+    if esp_state is None:
+        discovered = _discover_esp_state(blockdev, runner, settings)
+        if discovered is not None:
+            esp_state = discovered
+            log_sink.set_path(discovered.parent / Path(ESP_LOG_RELPATH).name)
     store = StateStore(args.state, esp_state, installer_version=args.installer_version)
 
     ui.start_reader()
@@ -313,13 +449,16 @@ def main(argv: list[str] | None = None) -> int:
         ui=ui,
         blockdev=blockdev,
         wifi=wifi,
+        runner=runner,
+        settings=settings,
         config=store.data["config"],
         device=store.data["device"],
         workdir=workdir,
-        esp_mount=esp_state.parent if esp_state else None,
+        esp_mount=Path(settings.esp_mount) if esp_state is not None else None,
         simulate=simulate,
         abort_requested=ui.abort_requested,
     )
+    ctx.extras["log_sink"] = log_sink
 
     try:
         result = run_pipeline(
@@ -339,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ui.step_list(store.step_list())
     if result.status == RESULT_DONE:
-        ui.done("macos")
+        ui.done(_reboot_target(store))
         return EXIT_OK
     if result.status == RESULT_ABORTED:
         ui.fatal(ERR_UI_ABORTED, "用户已中止安装，状态已落盘，可重新进入安装环境续装")

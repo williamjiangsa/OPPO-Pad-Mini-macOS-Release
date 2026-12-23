@@ -94,6 +94,10 @@ class StepContext:
         progress/log reporter.
     :param blockdev: :class:`backend.blockdev.BlockDevices` (or a fake).
     :param wifi: :class:`backend.wifi.WifiManager` (or a fake).
+    :param runner: :class:`backend.runner.CommandRunner` (or
+        :class:`backend.simulate.SimulatedRunner`) -- the single seam through
+        which steps reach external tools and mounts.
+    :param settings: :class:`backend.settings.InstallerSettings`.
     :param config: the user configuration (``state.json.config``).
     :param device: probed device facts (``state.json.device``).
     :param workdir: scratch directory inside the initramfs (tmpfs).
@@ -106,6 +110,8 @@ class StepContext:
     ui: Any = None
     blockdev: Any = None
     wifi: Any = None
+    runner: Any = None
+    settings: Any = None
     config: dict[str, Any] = field(default_factory=dict)
     device: dict[str, Any] = field(default_factory=dict)
     workdir: Any = None
@@ -195,6 +201,13 @@ class PipelineResult:
     status: str
     failed_step: str | None = None
     error: StepError | None = None
+    cause: StepError | None = None
+    """The step failure behind an ``aborted`` result, if any.
+
+    When the failure policy answers ``abort``, :attr:`status` is
+    ``aborted`` and :attr:`error` is ``ui.aborted`` (the user's decision), but
+    the *reason* they were asked is kept here so callers can report it.
+    """
     executed: tuple[str, ...] = ()
     verified: tuple[str, ...] = ()
     skipped: tuple[str, ...] = ()
@@ -280,10 +293,14 @@ def run_pipeline(
             skipped=tuple(skipped),
         )
 
-    def _aborted() -> PipelineResult:
+    def _aborted(
+        step_name: str | None = None, cause: StepError | None = None
+    ) -> PipelineResult:
         return PipelineResult(
             status=RESULT_ABORTED,
+            failed_step=step_name,
             error=StepError(ERR_UI_ABORTED, "用户已中止安装", recoverable=False),
+            cause=cause,
             executed=tuple(executed),
             verified=tuple(verified),
             skipped=tuple(skipped),
@@ -430,7 +447,7 @@ def run_pipeline(
                 skipped.append(name)
                 break
             if verdict == ON_FAILURE_ABORT:
-                return _aborted()
+                return _aborted(name, err)
             raise ValueError(f"on_failure returned unknown verdict {verdict!r}")
 
     return PipelineResult(

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
-"""Step registry assembly point -- **implementations land in the next batch**.
+"""Step registry assembly point for the nine ``STEP_ORDER`` implementations.
 
-This module deliberately contains no step logic.  It only declares the wiring
-contract that the nine ``STEP_ORDER`` implementations will plug into:
+Wiring contract:
 
-* each implementation subclasses :class:`backend.stepcore.Step`;
-* each is appended to :data:`STEP_CLASSES` in :data:`STEP_ORDER` order;
+* each implementation subclasses :class:`backend.stepcore.Step` and lives in its
+  own module in this package;
+* each is listed in :data:`STEP_CLASSES` in :data:`STEP_ORDER` order;
 * :func:`build_steps` instantiates them and :func:`missing_steps` tells
-  ``installerd`` which ids still have no implementation, so an incomplete
-  ramdisk fails loudly with ``step.missing`` instead of silently skipping work.
+  ``installerd`` which ids have no implementation, so an incomplete ramdisk
+  fails loudly with ``step.missing`` instead of silently skipping work.
 
 Standard library only (Python 3.11).
 """
@@ -20,12 +20,28 @@ from typing import Sequence
 
 from proto.step_ids import STEP_ORDER
 from backend.stepcore import Step, build_registry
+from backend.steps.boot import BootStep
+from backend.steps.check import CheckStep
+from backend.steps.esp import EspStep
+from backend.steps.firmware import FirmwareStep
+from backend.steps.gpt import GptStep
+from backend.steps.payload import PayloadStep
+from backend.steps.probe import ProbeStep
+from backend.steps.selfimage import SelfImageStep
+from backend.steps.shngroot import ShngrootStep
 
 #: Step classes to instantiate, in :data:`STEP_ORDER` order.
-#: Empty for now: ``check`` / ``probe`` / ``gpt`` / ``esp`` / ``shngroot`` /
-#: ``firmware`` / ``payload`` / ``selfimage`` / ``boot`` arrive in the next
-#: batch, each as its own module in this package.
-STEP_CLASSES: tuple[type[Step], ...] = ()
+STEP_CLASSES: tuple[type[Step], ...] = (
+    CheckStep,
+    ProbeStep,
+    GptStep,
+    EspStep,
+    ShngrootStep,
+    FirmwareStep,
+    PayloadStep,
+    SelfImageStep,
+    BootStep,
+)
 
 __all__ = ["STEP_CLASSES", "build_steps", "build_step_registry", "missing_steps"]
 
