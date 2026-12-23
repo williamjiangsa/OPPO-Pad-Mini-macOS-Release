@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# installer.img kernel config fragment, merged on top of arm64 gki_defconfig.
+#
+# Purpose: turn a stock GKI kernel into a self-contained, GBL-bootable
+# recovery/installer environment:
+#   * EFI stub   -> the Image itself is a PE32+/0xAA64 EFI application, which
+#                   is the only format GBL will load (see scripts/pack_bootimg.py
+#                   verify_aarch64_pe()).
+#   * Embedded initramfs -> we must NOT depend on the bootloader passing an
+#                   initrd; CONFIG_INITRAMFS_SOURCE bakes the rootfs into the
+#                   Image so `fastboot boot installer.img` is enough.
+#   * Built-in cmdline -> sidesteps the 511-byte boot header cmdline limit.
+#
+# Everything the on-device backend touches must be *built in*, never a module:
+# at the time /init runs there is no module tree yet.
+
+# --- EFI stub: makes the Image a PE32+ EFI application -------------------
+CONFIG_EFI=y
+CONFIG_EFI_STUB=y
+CONFIG_EFI_GENERIC_STUB=y
+CONFIG_EFI_ARMSTUB_DTB_LOADER=y
+CONFIG_DMI=y
+
+# --- Embedded initramfs (path is rewritten by the gki stage) -------------
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_INITRAMFS_SOURCE=""
+CONFIG_INITRAMFS_COMPRESSION_GZIP=y
+CONFIG_RD_GZIP=y
+
+# --- Built-in kernel cmdline --------------------------------------------
+# CONFIG_CMDLINE is filled in by the gki stage from fragments/cmdline.txt.
+CONFIG_CMDLINE=""
+CONFIG_CMDLINE_EXTEND=y
+
+# --- Vendor .ko loading (display/touch/wifi come from the device itself) -
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+# Stock vendor modules are signed with a key we do not have; do not enforce.
+# CONFIG_MODULE_SIG_FORCE is not set
+CONFIG_MODVERSIONS=y
+
+# --- Storage: UFS target disk, loop/dm for super unpacking ---------------
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_BLK_DEV_LOOP_MIN_COUNT=8
+CONFIG_MD=y
+CONFIG_BLK_DEV_DM=y
+CONFIG_DM_CRYPT=y
+CONFIG_SCSI=y
+CONFIG_SCSI_UFSHCD=y
+CONFIG_SCSI_UFS_QCOM=y
+CONFIG_BLK_DEV_SD=y
+CONFIG_PARTITION_ADVANCED=y
+CONFIG_EFI_PARTITION=y
+
+# --- Filesystems the install steps mount --------------------------------
+# erofs: vendor/odm images inside super.  ext4: persist.  f2fs: userdata.
+# vfat: the ESP we create on p17.
+CONFIG_EROFS_FS=y
+CONFIG_EROFS_FS_ZIP=y
+CONFIG_EXT4_FS=y
+CONFIG_F2FS_FS=y
+CONFIG_FAT_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_FAT_DEFAULT_IOCHARSET="utf8"
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
+CONFIG_NLS_UTF8=y
+CONFIG_TMPFS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+
+# --- Console over USB gadget (the only console before display comes up) --
+CONFIG_USB_GADGET=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_SERIAL=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_U_SERIAL=y
+CONFIG_USB_F_ACM=y
+CONFIG_U_SERIAL_CONSOLE=y
+
+# --- Touch input + framebuffer for the LVGL UI --------------------------
+CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
+CONFIG_INPUT_TOUCHSCREEN=y
+CONFIG_FB=y
+CONFIG_FB_DEVICE=y
+CONFIG_DRM=y
+CONFIG_DRM_FBDEV_EMULATION=y
+
+# --- Networking for the Apple CDN download ------------------------------
+CONFIG_NET=y
+CONFIG_INET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+
+# --- Misc: /init needs these --------------------------------------------
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_MULTIUSER=y
+CONFIG_SHMEM=y
+CONFIG_FUTEX=y
