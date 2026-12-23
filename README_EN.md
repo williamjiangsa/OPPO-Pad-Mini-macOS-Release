@@ -281,6 +281,7 @@ bash scripts/check_prereqs.sh
 
 If your tablet has never run macOS 27.3 before, follow the complete 7-step reproducible guide (downgrade & unlock → partition → build `SHNGROOT v2` → extract device firmware → local source build → one-time `--init-data` → companion apps):  
 - **[docs/FIRST_TIME_INSTALL.md · New User 0→1 Reproducible Installation Guide](docs/FIRST_TIME_INSTALL.md)**  
+- **[docs/INSTALLER_GUIDE.md · Tablet self-install environment (in development): zero-PC goal for setup, upgrades, reinstall, and recovery](docs/INSTALLER_GUIDE.md)**  
 - **[docs/BUILD_FROM_SOURCE.md · Build from Source Handbook (3-Source Architecture & Dependencies)](docs/BUILD_FROM_SOURCE.md)**
 
 ### Path U: Existing User Safe Upgrade (`v0.1.0`–`v0.4.0` → Latest, 100% Data Preserved)
