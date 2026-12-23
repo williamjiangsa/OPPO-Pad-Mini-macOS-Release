@@ -1,0 +1,112 @@
+# s2idle UFS command gate: park ALL run_cmd_slot submitters while storage is
+# quiescing / Hibern8'd so RootWindows/VFS sm8845_ufs_read_blocks cannot bypass
+# the IOKit overlay in Opd2515UfsBlockStorage.cpp.
+#
+# Why a new 0045 instead of editing 0007:
+#   0007's run_cmd_slot was replaced by 0019 (multi-slot) and wrapped by 0034
+#   (DDR boost). A hunk in 0007 would be overwritten. This patch applies to the
+#   post-0034/0037 wrapper, which is the single common submit entry for reads,
+#   ESP writes, and sync.
+#
+# Insertion point: bsd/dev/sm8845_ufs.c run_cmd_slot() — the 0034 wrapper
+# around run_cmd_slot_inner, immediately before g_ufs_read_active++ / boost hook.
+#
+# Semantics:
+#   sm8845_ufs_set_gated(1)  — off() FIRST, before drain. New commands wait.
+#   sm8845_ufs_set_gated(0)  — on()  LAST, after Hibern8 exit + IOKit wakeup.
+#   Waiters sleep on g_ufs_gate_event (50 ms slices), are NOT counted inflight
+#   (so drain can complete), and never error / never drop the command.
+#   2 s cap then proceed + serial warning: boot-CPU sleep-poll must not hang
+#   if it accidentally issues IO. Prefer a broken quiesce over a wedged SoC.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -49,6 +49,8 @@
+ int sm8845_ufs_esp_rw_active(void);
+ int sm8845_ufs_esp_write_blocks(uint64_t rel_lba, uint32_t count, const void *src, int fua);
+ int sm8845_ufs_esp_sync(void);
++void sm8845_ufs_set_gated(int on);
++uint32_t sm8845_ufs_get_gate_waiters(void);
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -165,6 +167,10 @@
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
++static volatile uint32_t g_ufs_gated;
++static volatile uint32_t g_ufs_gate_waiters;
++static volatile uint32_t g_ufs_gate_timeouts;
++static int g_ufs_gate_event;
+ 
+ static inline uint32_t
+ rd32(vm_offset_t a)
+@@ -694,11 +700,46 @@
+ 		return "device response/SCSI status error";
+ 	}
+ 	return NULL;
++}
++
++
++/* Park until s2idle ungate. Waiters are not inflight. Never returns an error
++ * and never drops the command. 2 s cap then proceed (anti-deadlock). */
++#define UFS_GATE_TIMEOUT_US 2000000ULL
++
++static void
++ufs_wait_ungated(void)
++{
++	uint64_t t0;
++	if (__atomic_load_n(&g_ufs_gated, __ATOMIC_SEQ_CST) == 0u) {
++		return;
++	}
++	__atomic_fetch_add(&g_ufs_gate_waiters, 1u, __ATOMIC_RELAXED);
++	t0 = now_us();
++	while (__atomic_load_n(&g_ufs_gated, __ATOMIC_SEQ_CST) != 0u) {
++		uint64_t elapsed = now_us() - t0;
++		if (elapsed >= UFS_GATE_TIMEOUT_US) {
++			uint32_t n = __atomic_fetch_add(&g_ufs_gate_timeouts, 1u, __ATOMIC_RELAXED) + 1u;
++			ufs_log("gated wait timeout %llu us (n=%u) — proceed (anti-deadlock)\n",
++			    elapsed, n);
++			sm8845_usbcon_printf("[ufs] gated wait timeout %lluus n=%u — proceed (anti-deadlock)\r\n",
++			    elapsed, n);
++			break;
++		}
++		assert_wait_timeout(&g_ufs_gate_event, THREAD_UNINT, 50, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++	__atomic_fetch_sub(&g_ufs_gate_waiters, 1u, __ATOMIC_RELAXED);
+ }
+ 
+ static const char *
+ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
++	/*
++	 * Common submit entry for READ, ESP WRITE, SYNC, QUERY, NOP.
++	 * Must run BEFORE g_ufs_read_active++ / ufsPreReadDdrBoost().
++	 */
++	ufs_wait_ungated();
+ 	if (c->read) {
+ 		__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
+ 		void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
+@@ -1518,6 +1559,21 @@
+ }
+ 
+ void
++sm8845_ufs_set_gated(int on)
++{
++	__atomic_store_n(&g_ufs_gated, on ? 1u : 0u, __ATOMIC_SEQ_CST);
++	if (!on) {
++		thread_wakeup(&g_ufs_gate_event);
++	}
++}
++
++uint32_t
++sm8845_ufs_get_gate_waiters(void)
++{
++	return __atomic_load_n(&g_ufs_gate_waiters, __ATOMIC_RELAXED);
++}
++
++void
+ sm8845_ufs_dump_diag(void)
+ {
+ 	if (!g_hc) {
