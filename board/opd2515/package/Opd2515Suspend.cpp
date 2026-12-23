@@ -273,19 +273,28 @@ int cmdSuspend(const char *line) {
 } // namespace
 
 extern "C" void opd2515_suspend_init(void) {
-    if (gInited) return;
-    seqInit(gSeq, kernelNowMs, nullptr, kDefaultTimeoutMs);
-    gSeq.enterPlatformSleep = platformSleepThunk;
-    uint32_t en = 0u;
-    (void)PE_parse_boot_argn("opd-sleep-en", &en, sizeof(en));
-    __atomic_store_n(&gSleepEn, en ? 1u : 0u, __ATOMIC_RELEASE);
-    gWork = thread_call_allocate(onWork, nullptr);
-    if (!gWork) return;
-    sm8845_usbcon_register_cmd(cmdSuspend);
-    gInited = true;
-    sm8845_usbcon_printf("[pm] suspend init opd-sleep-en=%u platform_live=0\r\n",
-                         __atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE));
-    if (en) {
+    // Lazy + re-entrant: DPU probe registers before rproc_init. seqInit must
+    // run once; a failed thread_call must not wipe a driver that already
+    // seqRegister'd (gInited stays false only until the table exists).
+    if (!gInited) {
+        seqInit(gSeq, kernelNowMs, nullptr, kDefaultTimeoutMs);
+        gSeq.enterPlatformSleep = platformSleepThunk;
+        uint32_t en = 0u;
+        (void)PE_parse_boot_argn("opd-sleep-en", &en, sizeof(en));
+        __atomic_store_n(&gSleepEn, en ? 1u : 0u, __ATOMIC_RELEASE);
+        gInited = true;
+        sm8845_usbcon_printf("[pm] suspend init opd-sleep-en=%u platform_live=0 (lazy registry live)\r\n",
+                             __atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE));
+    }
+    if (!gWork) gWork = thread_call_allocate(onWork, nullptr);
+    if (gWork) {
+        static bool cmdReg = false;
+        if (!cmdReg) {
+            sm8845_usbcon_register_cmd(cmdSuspend);
+            cmdReg = true;
+        }
+    }
+    if (__atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE) != 0u) {
         tryRegisterInterest();
         scheduleInterestRetry();
     }

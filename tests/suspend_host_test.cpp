@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "Opd2515SuspendProto.h"
+#include "Opd2515DisplayProto.h"
 
 using namespace opd2515_suspend;
 
@@ -364,6 +365,52 @@ static void testFakeSleepZeroDriversAndStepSkip() {
     CHECK(a.power == kOpdPowerOn);
 }
 
+static void testGpuSnapRestoreNotBlindOn() {
+    using namespace opd2515_gpu_sus;
+    CHECK(prepare(10u, 10u, 0u) == 0);
+    CHECK(prepare(11u, 10u, 0u) < 0); // in-flight fence
+    CHECK(prepare(10u, 10u, 1u) < 0); // display watch in flight
+
+    Snap s = { 1u, 0u, 0u, 0u, 0u };
+    capture(s, 0u, 1u, 1u, 7u); // IFPC off, MINBW on, DCVS on, OPP 7
+    CHECK(s.ifpcWant == 0u && s.minbwWant == 1u && s.dcvsWant == 1u && s.opp == 7u);
+    CHECK(beginOff(s) == 1);
+    CHECK(s.contract == 0u);
+    CHECK(beginOff(s) == 0); // idempotent
+
+    uint8_t ifpc = 1, minbw = 0, dcvs = 0;
+    uint32_t opp = 1;
+    CHECK(beginOn(s, ifpc, minbw, dcvs, opp) == 1);
+    CHECK(ifpc == 0u && minbw == 1u && dcvs == 1u && opp == 7u); // not blindly enabled
+    CHECK(s.contract == 1u);
+
+    // on() without off() (cancel after prepare): no-op, wants unchanged
+    uint8_t ifpc2 = 9, minbw2 = 9, dcvs2 = 9;
+    uint32_t opp2 = 99;
+    CHECK(beginOn(s, ifpc2, minbw2, dcvs2, opp2) == 0);
+    CHECK(ifpc2 == 9 && minbw2 == 9 && dcvs2 == 9 && opp2 == 99);
+}
+
+static void testDispSnapKeepScreenOff() {
+    using namespace opd2515_disp_sus;
+    Snap s = { 1u, 0u, 0u, 55u };
+    CHECK(beginOff(s, 1u, 1u, 40u) == kNop); // already DCS-asleep + ULPS
+    CHECK(s.panelWasAsleep == 1u);
+    CHECK(beginOn(s) == kNop); // must NOT wake a Buttons screen-off panel
+    CHECK(s.contract == 1u);
+
+    Snap t = { 1u, 0u, 0u, 55u };
+    CHECK(beginOff(t, 1u, 0u, 40u) == kEnsureUlps); // deepen lanes only
+    CHECK(beginOn(t) == kNop);
+
+    Snap u = { 1u, 0u, 0u, 55u };
+    CHECK(beginOff(u, 0u, 0u, 55u) == kSleepIn);
+    CHECK(beginOn(u) == kWakeOut);
+    CHECK(beginOn(u) == kNop); // on without a new off
+    CHECK(beginOff(u, 0u, 0u, 55u) == kSleepIn);
+    CHECK(beginOff(u, 0u, 0u, 55u) == kNop); // idempotent off
+}
+
 int main() {
     testFullOffOn();
     testPrepareFailRollback();
@@ -374,6 +421,8 @@ int main() {
     testSingleStepObservesSuspended();
     testFakeSleepSkipPlatform();
     testFakeSleepZeroDriversAndStepSkip();
-    std::printf("suspend_host_test: ALL PASS (9/9 suites)\n");
+    testGpuSnapRestoreNotBlindOn();
+    testDispSnapKeepScreenOff();
+    std::printf("suspend_host_test: ALL PASS (11/11 suites)\n");
     return 0;
 }

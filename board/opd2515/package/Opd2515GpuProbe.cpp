@@ -27,6 +27,8 @@
 
 #include "Opd2515Gen8Regs.h"
 #include "Opd2515PowerProto.h"
+#include "Opd2515DisplayProto.h"
+#include "Opd2515Suspend.h"
 
 using namespace opd2515_gen8;
 
@@ -675,6 +677,9 @@ IOLock *gHfiLock = nullptr;
 bool gHfiQuiet = false;
 volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
+volatile uint32_t gGpuSuspendHeld = 0u; // 1 = kOff: skip DCVS/IFPC ticks, refuse submit
+opd2515_gpu_sus::Snap gGpuSnap = { 1u, 0u, 1u, 0u, 0u };
+uint32_t gGpuPowerReg = 0u;
 int gGpuDcvsEvt = 0;
 volatile uint32_t gGpuBusyPct  = 0u;
 opd2515_power::GpuDcvsState gDcvs = {};
@@ -1858,6 +1863,7 @@ void gpuDcvsDisable(const char *why) {
 
 __attribute__((noinline))
 void gpuDcvsTick() {
+    if (__atomic_load_n(&gGpuSuspendHeld, __ATOMIC_ACQUIRE) != 0u) return;
     if (!gGpu || !gmuReadable()) return;
     const uint64_t nowAbs  = mach_absolute_time();
     const uint64_t busyNow = gpuReadBusyTicks();
@@ -2834,6 +2840,7 @@ void coreFillPwrupList() {
 
 __attribute__((noinline))
 void gpuIfpcTick() {
+    if (__atomic_load_n(&gGpuSuspendHeld, __ATOMIC_ACQUIRE) != 0u) return;
     if (!gGpu || !gmuReadable() || !gSubmitLock) return;
     const bool want = (__atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u);
     const bool isOn = (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u);
@@ -2968,6 +2975,87 @@ void gpuIfpcTick() {
     if (gIfpcWinCount < 64u) gIfpcWinCount++;
     const uint32_t winOff = static_cast<uint32_t>(__builtin_popcountll(gIfpcWinBits));
     __atomic_store_n(&gIfpcPct, (winOff * 100u) / gIfpcWinCount, __ATOMIC_RELEASE);
+}
+
+// Force IFPC runtime off without clearing gGpuIfpcWant (snapshot owns the want).
+void gpuIfpcForceOff() {
+    if (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) == 0u) return;
+    if (gSubmitLock) {
+        IOLockLock(gSubmitLock);
+        (void)coreEnsureOobLocked();
+        IOLockUnlock(gSubmitLock);
+    }
+    __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+}
+
+void gpuGxCollapseForSleep() {
+    if (!gSubmitLock) return;
+    IOLockLock(gSubmitLock);
+    if (gCoreOob) {
+        const bool prevQ = gWlogQuiet;
+        gWlogQuiet = true;
+        W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
+        gWlogQuiet = prevQ;
+        gCoreOob = false;
+        __atomic_fetch_add(&gIfpcCollapses, 1u, __ATOMIC_RELAXED);
+    }
+    IOLockUnlock(gSubmitLock);
+}
+
+int gpuPowerPrepare(void *) {
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return 0;
+    const uint32_t issued  = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : issued;
+    const uint32_t inflight = __atomic_load_n(&gDisplayWatch.inFlight, __ATOMIC_ACQUIRE);
+    return opd2515_gpu_sus::prepare(issued, retired, inflight);
+}
+
+int gpuPowerOff(void *) {
+    opd2515_gpu_sus::capture(
+        gGpuSnap,
+        static_cast<uint8_t>(__atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE));
+    if (!opd2515_gpu_sus::beginOff(gGpuSnap)) return 0;
+    __atomic_store_n(&gGpuSuspendHeld, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) gpuDcvsDisable("s2idle");
+    gpuIfpcForceOff();
+    // Lowest OPP + MINBW (GPU CX/GBIF vote, not APPS MC0/SH0). PREPARE_SLUMBER is
+    // a full GMU teardown (CM3 reset + rpmhStop) and is NOT used here — on() could
+    // not restore without re-running Stage 4.4. GX collapse via OOB_GPU_CLEAR is
+    // the existing "power-off capable" primitive.
+    (void)gpuVoteOpp(1u, true, true);
+    gpuGxCollapseForSleep();
+    sm8845_usbcon_printf("\r\n[gpu] s2idle OFF: opp=1 minbw=1 ifpc_want_saved=%u dcvs_want_saved=%u\r\n",
+                         gGpuSnap.ifpcWant, gGpuSnap.dcvsWant);
+    return 0;
+}
+
+int gpuPowerOn(void *) {
+    uint8_t ifpc = 0, minbw = 0, dcvs = 0;
+    uint32_t opp = 0;
+    if (!opd2515_gpu_sus::beginOn(gGpuSnap, ifpc, minbw, dcvs, opp)) return 0;
+    __atomic_store_n(&gGpuIfpcWant, ifpc, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuMinbwWant, minbw, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuDcvsWant, dcvs, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) && opp >= 1u) {
+        (void)gpuVoteOpp(opp, true, minbw != 0u && opp <= 1u);
+    }
+    __atomic_store_n(&gGpuSuspendHeld, 0u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+    sm8845_usbcon_printf("\r\n[gpu] s2idle ON: restored ifpc=%u minbw=%u dcvs=%u opp=%u\r\n",
+                         ifpc, minbw, dcvs, opp);
+    return 0;
+}
+
+void gpuRegisterPowerContract() {
+    if (__atomic_exchange_n(&gGpuPowerReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    static const Opd2515PowerDriver kDrv = {
+        "gpu", kOpdPrioLeaf, 1u, gpuPowerPrepare, gpuPowerOff, gpuPowerOn, nullptr
+    };
+    const int rc = opd2515_power_register(&kDrv);
+    sm8845_usbcon_printf("[gpu] power contract register rc=%d (prio=%u)\r\n", rc, kOpdPrioLeaf);
 }
 
 bool coreSmmuOn() {
@@ -4109,6 +4197,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                     sm8845_usbcon_printf("\r\n[gpu] Stage 4.4 LIVE (chip=0x%08x opp=%u/%uMHz cc=%u)\r\n",
                                          gChipId, oppSpeed, gGpuMhz[oppSpeed], __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE));
                     (void)opd2515_agx_publish("opd2515-a829");
+                    gpuRegisterPowerContract();
 
                     // Stay alive permanently serving AGXAccelerator; also runs hot-toggle GPU DCVS (16ms) & 2s watchdog.
                     uint32_t lastLoggedFsr = 0;
@@ -4117,17 +4206,22 @@ void runGpuProbe(void *arg, wait_result_t) {
                     uint32_t ipsPoll = 0;
                     uint64_t lastWatchAbs = mach_absolute_time();
                     for (;;) {
-                        const bool wantDcvs = (__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) != 0u);
-                        const bool isDcvs   = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u);
-                        if (wantDcvs && !isDcvs) gpuDcvsEnable();
-                        else if (!wantDcvs && isDcvs) gpuDcvsDisable("cmd");
+                        const bool held = (__atomic_load_n(&gGpuSuspendHeld, __ATOMIC_ACQUIRE) != 0u);
+                        if (!held) {
+                            const bool wantDcvs = (__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) != 0u);
+                            const bool isDcvs   = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u);
+                            if (wantDcvs && !isDcvs) gpuDcvsEnable();
+                            else if (!wantDcvs && isDcvs) gpuDcvsDisable("cmd");
+                        }
 
-                        const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
-                                                 __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
-                                                 __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
+                        const uint32_t waitMs = held ? 2000u :
+                            ((__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
+                              __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
+                              __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u);
                         assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
                         (void)thread_block(THREAD_CONTINUE_NULL);
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
+                        if (__atomic_load_n(&gGpuSuspendHeld, __ATOMIC_ACQUIRE) != 0u) continue;
 
                         if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
                             gpuDcvsTick();
@@ -4502,6 +4596,7 @@ int opd2515_gpu_unmap(uint32_t space, uint64_t gpuva, uint64_t size) {
 }
 
 int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence) {
+    if (__atomic_load_n(&gGpuSuspendHeld, __ATOMIC_ACQUIRE) != 0u) return -1;
     if (!opd2515_gpu_agx_up() || !gSubmitLock || !gSpaceLock || !ib || !dwords || !fence || n == 0 || n > 128u) {
         return -1;
     }
