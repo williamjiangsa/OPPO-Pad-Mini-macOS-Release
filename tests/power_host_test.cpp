@@ -9,7 +9,7 @@
 
 using namespace opd2515_power;
 
-// Host mirror of Opd2515ThermalPower.cpp scmiFastSet() redundant-write skip (FC doorbell counter).
+// FC doorbell counter stub: skip path uses production scmiFastSetShouldSkip().
 struct ScmiFcHostStub {
     uint32_t curLevel;
     uint32_t curKhz;
@@ -25,7 +25,7 @@ struct ScmiFcHostStub {
 static bool scmiFastSetHostStub(ScmiFcHostStub &ds, const ScmiPerfLevel *levels, uint32_t idx) {
     const uint32_t lvlVal = levels[idx].level;
     const uint32_t khz    = levels[idx].khz;
-    if (ds.curLevel == lvlVal && ds.curKhz == khz) {
+    if (scmiFastSetShouldSkip(ds.curLevel, ds.curKhz, lvlVal, khz)) {
         return true;
     }
     ds.doorbells++;
@@ -263,7 +263,9 @@ static void testCpuGovernorAndBoost() {
     st.curIdx = 0u;
     assert(cpuGovStep(lvls, 25u, cfg, st, kCpuGovFloorBusyPm, 450, 20u, 20u, 0u, true, false) == cfg.uiFloorIdx);
 
-    // 2c. scmiFastSet skip when target OPP already matches last issued level/kHz (host stub).
+    // 2c. scmiFastSet skip when target OPP already matches last issued level/kHz (production predicate).
+    assert(scmiFastSetShouldSkip(lvls[7u].level, lvls[7u].khz, lvls[7u].level, lvls[7u].khz));
+    assert(!scmiFastSetShouldSkip(lvls[7u].level, lvls[7u].khz, lvls[5u].level, lvls[5u].khz));
     ScmiFcHostStub fc = {};
     fc.seed(lvls[7u]);
     assert(scmiFastSetHostStub(fc, lvls, 7u) && fc.doorbells == 0u);
