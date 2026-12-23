@@ -15,6 +15,7 @@ Fail-before-fix coverage:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import subprocess
 import sys
@@ -91,34 +92,67 @@ class InstallerBuildCliTests(unittest.TestCase):
                 )
 
     def test_stage_flag_runs_each_parser(self) -> None:
-        """Each --stage name is accepted; fetch without the override must fail."""
-        for stage in STAGES:
-            extra: list[str] = []
-            if stage == "fetch":
-                extra = ["--allow-placeholder-pins"]
-            proc = _run([str(CLI), "--stage", stage, *extra])
-            self.assertEqual(
-                proc.returncode,
-                0,
-                f"--stage {stage} rc={proc.returncode} stderr={proc.stderr!r} stdout={proc.stdout!r}",
+        """Each --stage name is accepted and its parser runs.
+
+        The fetch stage is pointed at a placeholder-only pin file so this stays
+        an offline parser smoke test and never reaches out to the network.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = Path(tmp) / "placeholder.pins"
+            pins.write_text(
+                "# url slot-a.tar.gz https://example.invalid/slot-a.tar.gz\n"
+                + "0" * 64
+                + " 1 slot-a.tar.gz\n",
+                encoding="utf-8",
             )
+            for stage in STAGES:
+                extra: list[str] = []
+                if stage == "fetch":
+                    extra = ["--allow-placeholder-pins", "--pins", str(pins)]
+                proc = _run([str(CLI), "--stage", stage, *extra])
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"--stage {stage} rc={proc.returncode} stderr={proc.stderr!r} stdout={proc.stdout!r}",
+                )
 
 
 class FetchPlaceholderPinTests(unittest.TestCase):
+    """Placeholder handling is a property of fetch_sources, not of the shipped pins.
+
+    The production ``sources.pins`` now carries real digests, so these tests
+    build their own placeholder pin file instead of asserting on what happens
+    to be checked in.
+    """
+
+    PLACEHOLDER_PINS = (
+        "# url slot-a.tar.gz https://example.invalid/slot-a.tar.gz\n"
+        + "0" * 64
+        + " 1 slot-a.tar.gz\n"
+    )
+
+    def _write_placeholder_pins(self, tmp: str) -> Path:
+        pins = Path(tmp) / "placeholder.pins"
+        pins.write_text(self.PLACEHOLDER_PINS, encoding="utf-8")
+        return pins
+
     def test_fetch_rejects_all_zero_pins(self) -> None:
-        proc = _run([str(BUILD / "fetch_sources.py"), "--pins", str(PINS)])
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = self._write_placeholder_pins(tmp)
+            proc = _run([str(BUILD / "fetch_sources.py"), "--pins", str(pins)])
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("placeholder", proc.stderr.lower())
         self.assertIn("allow-placeholder-pins", proc.stderr)
 
     def test_fetch_allow_placeholder_skips(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            pins = self._write_placeholder_pins(tmp)
             dest = Path(tmp) / "src"
             proc = _run(
                 [
                     str(BUILD / "fetch_sources.py"),
                     "--pins",
-                    str(PINS),
+                    str(pins),
                     "--dest",
                     str(dest),
                     "--allow-placeholder-pins",
@@ -127,10 +161,57 @@ class FetchPlaceholderPinTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("skipped placeholder", proc.stdout)
 
-    def test_stage_fetch_without_override_fails(self) -> None:
-        proc = _run([str(CLI), "--stage", "fetch"])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("placeholder", proc.stderr.lower())
+
+class SourcePinsTests(unittest.TestCase):
+    """The shipped pins must be fully locked and self-describing."""
+
+    def _fetch_mod(self):
+        return _load("installer_fetch_sources", BUILD / "fetch_sources.py")
+
+    def test_no_placeholder_digests_remain(self) -> None:
+        pinslib = _load("installer_pinslib", BUILD / "pinslib.py")
+        pins = pinslib.read_pins(PINS)
+        unlocked = [
+            name
+            for name, variants in pins.items()
+            if any(pinslib.is_placeholder_digest(d) for d, _s in variants)
+        ]
+        self.assertEqual(unlocked, [], f"still placeholder: {unlocked}")
+
+    def test_every_pin_has_a_url(self) -> None:
+        pinslib = _load("installer_pinslib", BUILD / "pinslib.py")
+        fetch = self._fetch_mod()
+        pins = pinslib.read_pins(PINS)
+        urls = fetch.read_urls(PINS)
+        missing = sorted(set(pins) - set(urls))
+        self.assertEqual(missing, [], f"pins without a '# url' directive: {missing}")
+
+    def test_every_pin_has_a_real_size(self) -> None:
+        pinslib = _load("installer_pinslib", BUILD / "pinslib.py")
+        for name, variants in pinslib.read_pins(PINS).items():
+            for _digest, size in variants:
+                self.assertIsNotNone(size, name)
+                self.assertGreater(size, 1, f"{name}: size {size} looks like a stub")
+
+    def test_fetch_is_idempotent_for_matching_file(self) -> None:
+        """A file already on disk that matches its pin must not be re-downloaded.
+
+        The URL is deliberately unroutable: if the implementation tried to
+        fetch, this would fail instead of short-circuiting.
+        """
+        fetch = self._fetch_mod()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            payload = b"installer pin fixture\n"
+            (dest / "fixture.bin").write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            ok = fetch.fetch_one(
+                "fixture.bin",
+                "https://example.invalid/never-fetched",
+                [(digest, len(payload))],
+                dest,
+            )
+        self.assertTrue(ok)
 
 
 class InitramfsManifestTests(unittest.TestCase):
@@ -177,18 +258,18 @@ class PinslibFormatTests(unittest.TestCase):
         self.assertTrue(pinslib.is_placeholder_digest("0" * 64))
         self.assertFalse(pinslib.is_placeholder_digest("a" * 64))
 
-    def test_sources_pins_parses_as_placeholders(self) -> None:
+    def test_sources_pins_parse_identically_to_firmware_pins(self) -> None:
+        """installer pins must stay byte-compatible with scripts/firmware_pins.py.
+
+        Whether a given slot is still a placeholder is asserted separately in
+        SourcePinsTests; what matters here is that both parsers agree.
+        """
         pinslib = _load("installer_pinslib", BUILD / "pinslib.py")
         fw = _load("scripts_firmware_pins", FW_PINS)
         ours = pinslib.read_pins(PINS)
         theirs = fw.read_pins(PINS)
         self.assertEqual(ours, theirs)
         self.assertTrue(ours)
-        for name, variants in ours.items():
-            self.assertTrue(
-                any(pinslib.is_placeholder_digest(d) for d, _sz in variants),
-                f"{name} is not a placeholder pin",
-            )
 
 
 if __name__ == "__main__":

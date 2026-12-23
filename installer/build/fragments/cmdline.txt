@@ -1,0 +1,1 @@
+console=ttyGS0,115200 androidboot.hardware=qcom loglevel=7 printk.devkmsg=on panic=20 init=/init
