@@ -15,6 +15,7 @@
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/kpi_mbuf.h>
@@ -34,6 +35,7 @@ static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int opd2515_lpm_is_sleeping(void);
+extern "C" int opd2515_buttons_is_sleep_paced(void);
 extern "C" {
 void opd2515_usbnet_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515UsbNet.cpp");
 volatile int opd2515_usbnet_state = 0;
@@ -51,6 +53,10 @@ namespace {
 
 constexpr UInt64   kUsbNetLinkSpeedBps = 480ULL * 1000 * 1000; // USB 2.0 HS CDC-ECM
 constexpr uint32_t kUsbNetFrameCap     = 1536u;
+// Screen-off sleep-pacing: while the system is sleep-paced and en1 has seen no
+// traffic within this window, relax the RX poll to a low-wakeup cadence. Active
+// SSH-over-USB sessions keep a 20ms poll (never degraded), and any RX/TX re-arms it.
+constexpr uint64_t kUsbNetPacedIdleNs  = 2000000000ULL;  // 2 s
 // Locally administered device MAC -> EUI-64 IPv6 Link-Local fe80::4f:50ff:fe44:2517
 constexpr uint8_t  kUsbNetMac[6]       = { 0x02, 0x4f, 0x50, 0x44, 0x25, 0x17 };
 
@@ -73,6 +79,7 @@ class Opd2515UsbNet : public IOEthernetController {
     uint16_t               fLastTxEth = 0;
     uint16_t               fLastRxEth = 0;
     uint32_t               fLastRxLen = 0;
+    volatile uint64_t      fLastActivityAbs = 0;  // mach_absolute_time() of last TX/RX
 
     static void rxWorkerEntry(void *arg, wait_result_t) {
         static_cast<Opd2515UsbNet *>(arg)->rxLoop();
@@ -82,7 +89,9 @@ class Opd2515UsbNet : public IOEthernetController {
     void rxLoop() {
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
-                IOSleep(opd2515_lpm_is_sleeping() ? 250u : 20u);
+                const bool lpm = opd2515_lpm_is_sleeping() != 0;
+                const bool paced = opd2515_buttons_is_sleep_paced() != 0;
+                IOSleep((lpm || paced) ? 250u : 20u);
                 continue;
             }
             uint32_t batch = 0;
@@ -102,7 +111,27 @@ class Opd2515UsbNet : public IOEthernetController {
                 fRxDelivered++;
                 batch++;
             }
-            IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : 4u));
+            if (batch > 0) {
+                __atomic_store_n(&fLastActivityAbs, mach_absolute_time(), __ATOMIC_RELAXED);
+                IOSleep(1u);
+                continue;
+            }
+            uint32_t ms;
+            if (opd2515_lpm_is_sleeping()) {
+                ms = 200u;
+            } else if (opd2515_buttons_is_sleep_paced()) {
+                // Screen off & sleep-paced: keep an active en1 (recent RX/TX) at 20ms
+                // so SSH-over-USB stays responsive, and only relax to 250ms once idle.
+                const uint64_t last = __atomic_load_n(&fLastActivityAbs, __ATOMIC_RELAXED);
+                uint64_t idle_ns = 0;
+                if (last != 0) {
+                    absolutetime_to_nanoseconds(mach_absolute_time() - last, &idle_ns);
+                }
+                ms = (last != 0 && idle_ns < kUsbNetPacedIdleNs) ? 20u : 250u;
+            } else {
+                ms = 4u;
+            }
+            IOSleep(ms);
         }
     }
 
@@ -120,6 +149,7 @@ public:
     }
 
     IOReturn enable(IONetworkInterface *) override {
+        __atomic_store_n(&fLastActivityAbs, mach_absolute_time(), __ATOMIC_RELAXED);
         __atomic_store_n(&fEnabled, 1u, __ATOMIC_RELEASE);
         setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, kUsbNetLinkSpeedBps);
         return kIOReturnSuccess;
@@ -139,6 +169,9 @@ public:
             freePacket(packet);
             return ENOBUFS;
         }
+        // TX keeps the en1 debug/SSH path "recently active" so the RX poll stays at
+        // its responsive cadence while a session is up, even with the screen off.
+        __atomic_store_n(&fLastActivityAbs, mach_absolute_time(), __ATOMIC_RELAXED);
         size_t total = mbuf_pkthdr_len(packet);
         if (total < 14u || total > kUsbNetFrameCap) {
             freePacket(packet);
@@ -184,8 +217,15 @@ public:
                 ifnet_free_address_list(addrs);
             }
         }
+        const uint64_t lastAct = __atomic_load_n(&fLastActivityAbs, __ATOMIC_RELAXED);
+        uint32_t idleMs = 0;
+        if (lastAct != 0) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - lastAct, &ns);
+            idleMs = static_cast<uint32_t>(ns / 1000000ULL);
+        }
         sm8845_usbcon_printf(
-            "[net] en1 (USB-C ECM): mac=%02x:%02x:%02x:%02x:%02x:%02x en=%u flg=0x%x ipv6=%u ip4=%u.%u.%u.%u(%u) usb(act=%u alt=%u flt=0x%x) tx=%llu(ok=%llu drp=%llu %lluB eth=0x%04x) rx=%llu(ok=%llu drp=%llu err=%llu %lluB eth=0x%04x len=%u)\r\n",
+            "[net] en1 (USB-C ECM): mac=%02x:%02x:%02x:%02x:%02x:%02x en=%u flg=0x%x ipv6=%u ip4=%u.%u.%u.%u(%u) usb(act=%u alt=%u flt=0x%x) tx=%llu(ok=%llu drp=%llu %lluB eth=0x%04x) rx=%llu(ok=%llu drp=%llu err=%llu %lluB eth=0x%04x len=%u) paced=%u lpm=%u idle=%ums\r\n",
             fAddress[0], fAddress[1], fAddress[2], fAddress[3], fAddress[4], fAddress[5],
             __atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE), flags, has6 ? 1u : 0u,
             ip4[0], ip4[1], ip4[2], ip4[3], has4 ? 1u : 0u,
@@ -193,7 +233,9 @@ public:
             (unsigned long long)fTxCalls, (unsigned long long)txOk, (unsigned long long)txDrp,
             (unsigned long long)txB, fLastTxEth,
             (unsigned long long)fRxDelivered, (unsigned long long)rxOk, (unsigned long long)rxDrp,
-            (unsigned long long)fRxErrs, (unsigned long long)rxB, fLastRxEth, fLastRxLen);
+            (unsigned long long)fRxErrs, (unsigned long long)rxB, fLastRxEth, fLastRxLen,
+            (opd2515_buttons_is_sleep_paced() != 0) ? 1u : 0u,
+            (opd2515_lpm_is_sleeping() != 0) ? 1u : 0u, idleMs);
     }
 
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }

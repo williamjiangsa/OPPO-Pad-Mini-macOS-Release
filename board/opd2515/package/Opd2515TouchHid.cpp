@@ -930,6 +930,23 @@ static uint32_t gKbdWakeScratch[opd2515_touch::TouchPerfRing::kCap] = {};
 static volatile uint32_t gKbdDropped = 0;
 static volatile uint32_t gKeepaliveSec = 45u; // silent IOPMrootDomain::reportUserInput() keepalive (0=off)
 static volatile uint32_t gKeepaliveCount = 0;
+static volatile uint32_t gSleepEnParsed = 0u;
+static volatile uint32_t gSleepEnKeepaliveOff = 0u;
+static volatile uint32_t gSleepEnKeepaliveLogged = 0u;
+
+// opd-sleep-en=1: stop the 45s fake user-activity pulse so macOS can idle-sleep.
+// Parsed here (not via Suspend.o) so HID still gates keepalive if the sequencer
+// is not yet linked. Buttons screen-off still set_keepalive(0)/restore 45 —
+// that path is untouched; this only skips reportPmUserActivity in the tick.
+static uint32_t hidSleepEnBlocksKeepalive() {
+    if (__atomic_load_n(&gSleepEnParsed, __ATOMIC_ACQUIRE) == 0u) {
+        uint32_t en = 0u;
+        (void)PE_parse_boot_argn("opd-sleep-en", &en, sizeof(en));
+        __atomic_store_n(&gSleepEnKeepaliveOff, en ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSleepEnParsed, 1u, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&gSleepEnKeepaliveOff, __ATOMIC_ACQUIRE);
+}
 static volatile uint32_t gWakeCount = 0;
 static opd2515_kbd::KbdWatchdogState gKbdWdog = {};
 
@@ -1100,7 +1117,11 @@ void kbdWorkerThread(void *, wait_result_t) {
         if (!haveEv) {
             checkKbdStuckKeyWatchdog(__atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE));
             const uint32_t kaSec = __atomic_load_n(&gKeepaliveSec, __ATOMIC_ACQUIRE);
-            if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
+            if (hidSleepEnBlocksKeepalive()) {
+                if (__atomic_exchange_n(&gSleepEnKeepaliveLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                    sm8845_usbcon_printf("[hid] opd-sleep-en=1: 45s PM keepalive disabled\r\n");
+                }
+            } else if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
                 uint64_t now = mach_absolute_time(), dtNs = 0;
                 if (now > lastKeepaliveAbs) {
                     absolutetime_to_nanoseconds(now - lastKeepaliveAbs, &dtNs);

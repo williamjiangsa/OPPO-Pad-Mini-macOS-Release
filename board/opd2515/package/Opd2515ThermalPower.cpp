@@ -2352,19 +2352,24 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
 // 30 s races the SM8845 inbound-transfer quirk (USB host forces WFI) and IFPC
 // before GMU FEATURE_CTRL is live. No E2/E3 evidence that 30 s is safe.
 static uint32_t gStage7BootLevel = 0u;
+static uint32_t gCl5Off = 0u; // opd-cl5-off=1 -> C4-only after 75s (default auto CL5)
 static constexpr uint32_t kStage7AutoEnableMs = 75000u; // 75 s settle; do not cut to 30 s
 static void stage7AutoEnableThread(void *, wait_result_t) {
     IOSleep(kStage7AutoEnableMs);
     const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
-    sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy (gov/dcvs/ifpc/c4 after %ums)...\r\n",
-                         lvl, kStage7AutoEnableMs);
+    const uint32_t cl5Off = __atomic_load_n(&gCl5Off, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy (gov/dcvs/ifpc/idle after %ums, cl5_off=%u)...\r\n",
+                         lvl, kStage7AutoEnableMs, cl5Off);
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
     (void)ensureGovThreadStarted();
     opd2515_gpu_set_dcvs(1);
     if (lvl >= 2u) {
         opd2515_gpu_set_ifpc(1);
-        (void)opd2515_psci_idle_set_mode(1u); // C4 core retention
+        const uint32_t idleMode = opd2515_lpm::psciAutoIdleMode(cl5Off != 0u);
+        (void)opd2515_psci_idle_set_mode(idleMode); // 2=CL5 auto (C4 fallback); 1=C4-only if opd-cl5-off=1
+        sm8845_usbcon_printf("\r\n[s7] psci idle mode=%u (want=%u cl5_off=%u min_res_cl5=%uus)\r\n",
+                             opd2515_psci_idle_get_mode(), idleMode, cl5Off, opd2515_lpm::kResCl5Us);
         // Wave 1 T1.2 + Wave 2 T2.1: enable CPU-only decoupled DDR auto + ACV BIT(2) perfmode
         if (ddrEnsureProbed()) {
             __atomic_store_n(&gDdr.acvAutoMask, DdrCpuAutoConfig{}.acvPerfMask, __ATOMIC_RELEASE);
@@ -2397,11 +2402,13 @@ extern "C" void opd2515_thermal_power_init(void) {
     gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
     sm8845_usbcon_register_cmd(parseStage7Cmd);
 
-    uint32_t s7 = 2u; // default = former opd-stage7=2 (gov + DCVS + IFPC + C4)
-    uint32_t s7off = 0u, rel = 0u;
+    uint32_t s7 = 2u; // default = former opd-stage7=2 (gov + DCVS + IFPC + C4/CL5)
+    uint32_t s7off = 0u, rel = 0u, cl5off = 0u;
     (void)PE_parse_boot_argn("opd-stage7", &s7, sizeof(s7));
     (void)PE_parse_boot_argn("opd-stage7-off", &s7off, sizeof(s7off));
+    (void)PE_parse_boot_argn("opd-cl5-off", &cl5off, sizeof(cl5off));
     (void)PE_parse_boot_argn("opd-release", &rel, sizeof(rel));
+    __atomic_store_n(&gCl5Off, cl5off, __ATOMIC_RELEASE);
     if (s7off != 0u) {
         s7 = 0u; // explicit rollback to Hot-Toggle default OFF
     } else if (rel != 0u && s7 == 0u) {
