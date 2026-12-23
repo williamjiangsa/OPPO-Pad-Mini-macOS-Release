@@ -21,6 +21,11 @@ void opd2515_psci_idle_get_ext(uint64_t *cl5_denied, uint64_t *ss3_denied,
                                uint64_t *c4_fallback, uint32_t *idle_mask,
                                uint32_t *cl0_mask, uint32_t *cl1_mask);
 
+// Dedicated CL5 observability for first-boot "did CL5 actually enter?" (ABI-additive).
+void opd2515_psci_idle_get_cl5_obs(uint64_t *enter, uint64_t *try_cnt,
+                                   uint64_t *denied, uint64_t *c4_fb,
+                                   uint64_t *res_ns, uint64_t *downgrade);
+
 #ifdef __cplusplus
 }
 #endif

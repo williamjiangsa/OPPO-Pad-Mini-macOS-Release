@@ -60,10 +60,13 @@ void dumpIdle() {
     opd2515_psci_idle_get_stats(&wfiC, &c4C, &cl5C, &ss3C, &wfiNs, &c4Ns, &cl5Ns, &ss3Ns,
                                 &fails, &uiSk, &lastErr, &osi);
     opd2515_psci_idle_get_ext(&cl5Den, &ss3Den, &c4Fb, &idleM, &cl0M, &cl1M);
+    uint64_t cl5Enter = 0, cl5Try = 0, cl5DenObs = 0, cl5Fb = 0, cl5ResNs = 0, cl5Down = 0;
+    opd2515_psci_idle_get_cl5_obs(&cl5Enter, &cl5Try, &cl5DenObs, &cl5Fb, &cl5ResNs, &cl5Down);
     const uint64_t tot = wfiNs + c4Ns + cl5Ns + ss3Ns;
     sm8845_usbcon_printf(
         "\r\n[lpm] idle: mode=%u osi=%u sleeping=%u masks(idle=0x%02x cl0=0x%02x cl1=0x%02x)\r\n"
         "[lpm] cnts: wfi=%llu(%u%%) c4=%llu(%u%%) cl5=%llu(%u%%) ss3=%llu(%u%%)\r\n"
+        "[lpm] cl5: enter=%llu try=%llu abort_den=%llu c4_fb=%llu res_ms=%llu mode_down=%llu min_res_us=%u\r\n"
         "[lpm] race: cl5_den=%llu ss3_den=%llu c4_fb=%llu ui_skip=%llu fail=%llu err=%d\r\n",
         opd2515_psci_idle_get_mode(), osi, __atomic_load_n(&gLpm.sleeping, __ATOMIC_ACQUIRE),
         idleM, cl0M, cl1M,
@@ -71,6 +74,9 @@ void dumpIdle() {
         (unsigned long long)c4C,  tot ? static_cast<uint32_t>((c4Ns  * 100ULL) / tot) : 0u,
         (unsigned long long)cl5C, tot ? static_cast<uint32_t>((cl5Ns * 100ULL) / tot) : 0u,
         (unsigned long long)ss3C, tot ? static_cast<uint32_t>((ss3Ns * 100ULL) / tot) : 0u,
+        (unsigned long long)cl5Enter, (unsigned long long)cl5Try,
+        (unsigned long long)cl5DenObs, (unsigned long long)cl5Fb,
+        (unsigned long long)(cl5ResNs / 1000000ULL), (unsigned long long)cl5Down, kResCl5Us,
         (unsigned long long)cl5Den, (unsigned long long)ss3Den, (unsigned long long)c4Fb,
         (unsigned long long)uiSk, (unsigned long long)fails, lastErr);
 }

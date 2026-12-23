@@ -11,7 +11,7 @@
  #endif
  
  #if defined(APPLETYPHOON)
-@@ -1310,4 +1311,270 @@ sleepTokenBuffer_init(void)
+@@ -1310,4 +1311,306 @@ sleepTokenBuffer_init(void)
  		sleepTokenBuffer = ml_io_map(((vm_offset_t const *)prop)[0], ((vm_size_t const *)prop)[1]);
  	}
  }
@@ -23,6 +23,12 @@
 + *   - C4  (core retention, standby bit30=0): param=0x04, min-res 560us (Perf) / 686us (Prime)
 + *   - CL5 (cluster domain retention, lvl 1): param=0x01000054, min-res 9144us (6x Perf / 2x Prime)
 + *   - SS3 (system domain retention, lvl 2):  param=0x0200b354, min-res 10150us (all 8 CPUs; do NOT OR!)
++ *
++ * CPU_SUSPEND is issued as `smc #0` PSCI 64-bit 0xC4000001 from EL1 (GBL/UEFI boot).
++ * This is NOT a Gunyah HVC vCPU_SUSPEND path; OSI last-man lives entirely in this file.
++ *
++ * Auto idle (Stage 7 after 75s): mode=2 allows last-man CL5; SS3 stays mode=3 manual only.
++ * `opd-cl5-off=1` keeps mode=1 (C4-only). Fail-closed: 8 consecutive SMC errors still drop mode.
 + *
 + * OSI last-man coordination (B5.1):
 + *   - opd_psci_idle_mask sets a CPU's bit ONLY while entering CPU_SUSPEND (never WFI / ui_until).
@@ -58,8 +64,10 @@
 +static uint64_t opd_psci_cl5_denied[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_ss3_denied[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_c4_fb[OPD_PSCI_CPUS];
++static uint64_t opd_psci_cl5_try[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_fail[OPD_PSCI_CPUS];
 +static uint64_t opd_psci_ui_skips[OPD_PSCI_CPUS];
++static uint64_t opd_psci_mode_down;
 +
 +static inline uint32_t
 +opd_psci_pop8(uint32_t m)
@@ -209,6 +217,30 @@
 +	if (cl1_mask)    *cl1_mask    = __atomic_load_n(&opd_psci_cl_mask[1], __ATOMIC_RELAXED);
 +}
 +
++void opd2515_psci_idle_get_cl5_obs(uint64_t *enter, uint64_t *try_cnt,
++                                 uint64_t *denied, uint64_t *c4_fb,
++                                 uint64_t *res_ns, uint64_t *downgrade);
++void
++opd2515_psci_idle_get_cl5_obs(uint64_t *enter, uint64_t *try_cnt,
++                             uint64_t *denied, uint64_t *c4_fb,
++                             uint64_t *res_ns, uint64_t *downgrade)
++{
++	uint64_t en = 0, tr = 0, dn = 0, fb = 0, tm = 0;
++	for (unsigned i = 0; i < OPD_PSCI_CPUS; ++i) {
++		en += opd_psci_cl5_cnt[i];
++		tr += opd_psci_cl5_try[i];
++		dn += opd_psci_cl5_denied[i];
++		fb += opd_psci_c4_fb[i];
++		tm += opd_psci_cl5_time[i];
++	}
++	if (enter) *enter = en;
++	if (try_cnt) *try_cnt = tr;
++	if (denied) *denied = dn;
++	if (c4_fb) *c4_fb = fb;
++	if (res_ns) absolutetime_to_nanoseconds(tm, res_ns);
++	if (downgrade) *downgrade = opd_psci_mode_down;
++}
++
 +void opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop);
 +void
 +opd2515_psci_idle_wfi(unsigned cpu, uint64_t pop)
@@ -253,6 +285,9 @@
 +						}
 +					}
 +				}
++				if (chosen == 2u) {
++					opd_psci_cl5_try[cpu]++;
++				}
 +				int32_t r = opd_psci_smc(0xc4000001u, param);
 +				if (r == OPD_PSCI_ERR_DENIED && chosen >= 2u) {
 +					if (chosen == 3u) opd_psci_ss3_denied[cpu]++;
@@ -271,6 +306,7 @@
 +				}
 +				opd_psci_last_err = r;
 +				if (++opd_psci_fail[cpu] >= 8u) {
++					opd_psci_mode_down++;
 +					__atomic_store_n(&opd_psci_mode, chosen > 1u ? (chosen - 1u) : 0u, __ATOMIC_RELEASE);
 +				}
 +			}

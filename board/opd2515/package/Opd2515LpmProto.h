@@ -29,10 +29,20 @@ constexpr uint32_t kPsciStateC4        = 0x00000004u;
 constexpr uint32_t kPsciStateCl5       = 0x01000054u; // cluster-pd0 / cluster-pd1 (level 1)
 constexpr uint32_t kPsciStateSs3       = 0x0200b354u; // cluster-pd2 (level 2, do NOT OR with CL5!)
 
+constexpr uint32_t kPsciModeWfi        = 0u;
+constexpr uint32_t kPsciModeC4         = 1u;
+constexpr uint32_t kPsciModeCl5        = 2u; // auto-idle ceiling (SS3 stays manual)
+constexpr uint32_t kPsciModeSs3        = 3u;
+
 constexpr uint32_t kResC4PerfUs        = 560u;
 constexpr uint32_t kResC4PrimeUs       = 686u;
-constexpr uint32_t kResCl5Us           = 9144u;
+constexpr uint32_t kResCl5Us           = 9144u;  // capture/live.dts cluster-pd min-residency-us (break-even)
 constexpr uint32_t kResSs3Us           = 10150u;
+
+// Stage 7 auto-idle after 75s settle: CL5 allowed, SS3 never auto. `opd-cl5-off=1` stays C4-only.
+inline uint32_t psciAutoIdleMode(bool cl5Off) {
+    return cl5Off ? kPsciModeC4 : kPsciModeCl5;
+}
 
 constexpr uint32_t kCluster0Size       = 6u; // cpu@0..500 (Aff2=0)
 constexpr uint32_t kCluster1Size       = 2u; // cpu@10000..10100 (Aff2=1)
