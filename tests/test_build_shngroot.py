@@ -7,11 +7,14 @@ from __future__ import annotations
 import bz2
 import hashlib
 import importlib.util
+import io
 import json
+import os
 import plistlib
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -83,9 +86,14 @@ def make_synthetic_udif(path: Path, chunks_spec: list[tuple[int, bytes]]) -> byt
     return bytes(expected)
 
 
+def _stream_fn(w):
+    return [w["data"][:5000], w["data"][5000:]]
+
+
 class TestBuildShngroot(unittest.TestCase):
     def setUp(self) -> None:
         self.mod = load_mod()
+        self.mod._PROGRESS_NDJSON = False
 
     def test_shngroot_roundtrip_and_tamper_detection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -267,6 +275,142 @@ class TestBuildShngroot(unittest.TestCase):
             with mock.patch.object(self.mod.subprocess, "run", side_effect=intercept_key_only):
                 plain = self.mod.decrypt_aea_if_needed(enc, backend="ipsw", delete_aea=False)
                 self.assertEqual(plain.read_bytes(), payload)
+
+    def test_filesink_matches_path_api_byte_for_byte(self) -> None:
+        specs, _ = self.mod._synthetic_self_test_specs()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            via_path = td_p / "via-path.img"
+            via_sink = td_p / "via-sink.img"
+            self.mod.build_shngroot_from_streams(specs, _stream_fn, via_path, check_pins=False)
+            sink = self.mod.FileSink(via_sink)
+            self.mod.build_shngroot_from_streams(
+                specs, _stream_fn, via_sink, check_pins=False, sink=sink,
+            )
+            self.assertEqual(via_path.read_bytes(), via_sink.read_bytes())
+            self.mod.verify_shngroot(via_sink, check_pins=False)
+
+    def test_resume_after_kill_then_full_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out = td_p / "synthetic-shngroot.img"
+            state = td_p / "resume.json"
+            env = os.environ.copy()
+            env["SHNGROOT_TEST_INTERRUPT_BYTES"] = "4000"
+            env["SHNGROOT_TEST_INTERRUPT_KILL"] = "1"
+            killed = subprocess.run(
+                [sys.executable, str(SCRIPT), "--self-test", "--out", str(out), "--resume-state", str(state)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(killed.returncode, 0)
+            self.assertTrue(state.is_file(), msg=killed.stderr)
+            meta = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(meta["version"], 1)
+            self.assertIn("next_offset", meta)
+            self.assertIn("completed_windows", meta)
+            self.assertNotIn("OS", meta["completed_windows"])
+
+            resumed = subprocess.run(
+                [sys.executable, str(SCRIPT), "--self-test", "--out", str(out), "--resume-state", str(state)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(resumed.returncode, 0, msg=resumed.stderr + resumed.stdout)
+            ver = self.mod.verify_shngroot(out, check_pins=False)
+            self.assertEqual(ver["version"], 2)
+            self.assertEqual(ver["count"], 4)
+            done = json.loads(state.read_text(encoding="utf-8"))
+            self.assertTrue(done.get("complete"))
+            self.assertEqual(done["completed_windows"], ["OS", "SystemOS"])
+
+    def test_resume_after_inprocess_interrupt_spot_check(self) -> None:
+        specs, _ = self.mod._synthetic_self_test_specs()
+
+        def chunked(w):
+            data = w["data"]
+            for i in range(0, len(data), self.mod.BLOCK_4K):
+                yield data[i:i + self.mod.BLOCK_4K]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out = td_p / "img"
+            state = td_p / "state.json"
+            with mock.patch.dict(os.environ, {"SHNGROOT_TEST_INTERRUPT_BYTES": "8192"}, clear=False):
+                os.environ.pop("SHNGROOT_TEST_INTERRUPT_KILL", None)
+                with self.assertRaises(self.mod.BuildError) as ctx:
+                    self.mod.build_shngroot_from_streams(
+                        specs, chunked, out, check_pins=False, resume_state_path=state,
+                    )
+            self.assertIn("test interrupt", str(ctx.exception))
+            self.assertTrue(state.is_file())
+            os.environ.pop("SHNGROOT_TEST_INTERRUPT_BYTES", None)
+            self.mod.build_shngroot_from_streams(
+                specs, chunked, out, check_pins=False, resume_state_path=state,
+            )
+            ver = self.mod.verify_shngroot(out, check_pins=False)
+            self.assertEqual(ver["count"], 4)
+
+    def test_progress_ndjson_self_test_emits_write_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "img"
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--self-test", "--out", str(out), "--progress-ndjson"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertGreater(len(lines), 0, msg=proc.stderr)
+            stages = set()
+            for ln in lines:
+                ev = json.loads(ln)
+                self.assertEqual(ev["type"], "progress")
+                self.assertIn(ev["stage"], {"download", "write"})
+                self.assertIn("message", ev)
+                self.assertIn("fraction", ev)
+                self.assertIn("bytesDone", ev)
+                self.assertIn("bytesTotal", ev)
+                self.assertGreaterEqual(ev["fraction"], 0.0)
+                self.assertLessEqual(ev["fraction"], 1.0)
+                stages.add(ev["stage"])
+            self.assertIn("write", stages)
+
+    def _main_stderr(self, argv: list[str]) -> tuple[int, str]:
+        buf = io.StringIO()
+        with mock.patch.object(self.mod.sys, "stderr", buf):
+            rc = self.mod.main(argv)
+        return rc, buf.getvalue()
+
+    def test_out_blockdev_rejected_non_linux(self) -> None:
+        with mock.patch.object(self.mod.platform, "system", return_value="Darwin"):
+            rc, err = self._main_stderr(["--out-blockdev", "/dev/sda16", "--allow-blockdev"])
+        self.assertEqual(rc, 1)
+        self.assertIn("not Linux", err)
+        with self.assertRaises(self.mod.BuildError) as ctx:
+            with mock.patch.object(self.mod.platform, "system", return_value="Windows"):
+                self.mod.validate_blockdev_target("/dev/sda16", allow_blockdev=True)
+        self.assertIn("not Linux", str(ctx.exception))
+
+    def test_out_blockdev_rejected_without_allow(self) -> None:
+        with mock.patch.object(self.mod.platform, "system", return_value="Linux"):
+            rc, err = self._main_stderr(["--out-blockdev", "/dev/sda16"])
+        self.assertEqual(rc, 1)
+        self.assertIn("allow-blockdev", err)
+
+    def test_out_blockdev_rejected_wrong_partname(self) -> None:
+        with (
+            mock.patch.object(self.mod.platform, "system", return_value="Linux"),
+            mock.patch.object(self.mod, "read_block_partname", return_value="userdata"),
+        ):
+            rc, err = self._main_stderr(["--out-blockdev", "/dev/sda16", "--allow-blockdev"])
+        self.assertEqual(rc, 1)
+        self.assertIn("userdata", err)
+        self.assertIn("unixnu", err)
+
+    def test_out_and_out_blockdev_mutually_exclusive(self) -> None:
+        rc, err = self._main_stderr([
+            "--out", "foo.img", "--out-blockdev", "/dev/sda16", "--allow-blockdev",
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn("mutually exclusive", err)
 
 
 if __name__ == "__main__":

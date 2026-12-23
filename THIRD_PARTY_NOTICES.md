@@ -262,3 +262,51 @@ source (`docs/BUILD_FROM_SOURCE.md`) or builds optional companion tools:
 - **Mesa / Freedreno Turnip** (inside `AdrenoMetal` builds) — `MIT`.
 - **gbl_root_canoe** (`https://github.com/SuperTurtleDev/gbl_root_canoe`, fork `https://github.com/GuangYiDing/gbl_root_canoe`) — `GPL-3.0-only` (full text in [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt)).
 - **librime** (`BSD-3-Clause`) & **rime-ice** (`GPL-3.0-only`) — used only when a user locally builds the optional `tools/tablet/OPDInputMethod/` Chinese IME.
+
+---
+
+## 6. OPD2515 Tablet Installer (`installer/`) — Build-Time Sources in `installer.img`
+
+The open-source **`installer.img`** (tablet self-install / ESP maintenance environment) is
+assembled from pinned upstream sources downloaded at build time (see `installer/build/`;
+those trees are gitignored and **not** committed here). Corresponding license texts and
+source offers apply to the **distributed `installer.img` binary** as required by each
+license. This repository distributes **no** Apple IPSW payloads, OPPO/Qualcomm firmware,
+or prebuilt `boot.img`.
+
+- **LVGL** 9.x (`https://github.com/lvgl/lvgl`) — **MIT** — Touchscreen installer UI
+  (widgets, themes) statically linked in the initramfs front-end.
+- **cJSON** (`https://github.com/DaveGamble/cJSON`) — **MIT** — JSON line protocol between
+  the LVGL UI and the Python install backend.
+- **BusyBox** (`https://busybox.net/`, pinned release) — **GPL-2.0-only** — Core userland
+  utilities and initramfs shell toolset.
+- **gptfdisk** / **sgdisk** (`https://sourceforge.net/projects/gptfdisk/`) — **GPL-2.0** —
+  Offline GPT apply/verify for `p16`/`p17` partitioning.
+- **wpa_supplicant** (`https://w1.fi/wpa_supplicant/`) — **BSD** (upstream `README`) —
+  Wi-Fi association during on-tablet install.
+- **Python** 3.11 (`https://www.python.org/`) — **PSF-2.0** — Stdlib-only install backend
+  and networking helpers inside initramfs.
+- **lzfse** (`https://github.com/lzfse/lzfse`) — **BSD-3-Clause** — LZFSE decompression
+  alongside IPSW/UDIF handling.
+- **android-tools** **lpunpack** / **liblp** (AOSP `system/core` / `build/make` tooling,
+  pinned tag) — **Apache-2.0** — Unpack `super` dynamic partitions for vendor firmware
+  extraction.
+- **LVM2** / **dmsetup** (`https://sourceware.org/git/?p=lvm2.git`) — **GPL-2.0** /
+  **LGPL-2.1** (per upstream file) — Device-mapper setup for `super`/`vendor` access.
+- **kmod** (`https://git.kernel.org/pub/scm/utils/kernel/kmod/kmod.git`) — **LGPL-2.1** —
+  Userspace module helpers where required by the initramfs bring-up chain.
+- **mtools** (`https://www.gnu.org/software/mtools/`) — **GPL-3.0** — FAT/ESP file
+  manipulation from Linux (aligned with host `prepare_esp_upgrade.py` flows).
+- **dosfstools** / **mkfs.fat** (`https://github.com/dosfstools/dosfstools`) — **GPL-3.0**
+  — Create `unixnu_esp` (`p17`) FAT32 volumes.
+- **ipsw** / **blacktop/ipsw** (`https://github.com/blacktop/ipsw`, Go static binary for
+  `linux/arm64`) — **MIT** — IPSW/UDIF parsing for on-device `build_shngroot.py` streaming.
+- **AOSP Android Common Kernel (GKI)** (`https://android.googlesource.com/kernel/common/`,
+  pinned tag) — **GPL-2.0-only** — Rebuilt EFI-stub Linux kernel image embedded in
+  `installer.img` (vendor modules loaded from the device, not redistributed).
+- **gpt.py** (`https://github.com/UniXNU/UniXNU`, pinned commit via installer build pins) —
+  **BSD-2-Clause-Patent** (per upstream `UniXNU` at fetched commit) — Offline GPT layout
+  math reused from the macOS host install flow.
+- **f2fs-shrink** (`f2fs-shrink.c` in `UniXNU/UniXNU`, pinned commit) —
+  **BSD-2-Clause-Patent** (per upstream at fetched commit) — Static `f2fs-shrink` probe/shrink
+  tool for Android `userdata` capacity checks before repartitioning.

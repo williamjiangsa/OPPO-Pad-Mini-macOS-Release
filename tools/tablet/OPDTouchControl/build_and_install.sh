@@ -72,6 +72,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingAnimations.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingViews.swift" \
   "$SCRIPT_DIR/Onboarding/OPDOnboardingWindowController.swift" \
+  "$SCRIPT_DIR/Onboarding/OPDOnboardingFirmwareImport.swift" \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
