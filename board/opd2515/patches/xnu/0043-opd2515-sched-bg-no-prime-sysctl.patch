@@ -1,0 +1,131 @@
+# Wave 4B (docs/34 T4.4): userspace control + verification surface for the OPD2515
+# "no background work on the Prime cluster" scheduler policy added in
+# 0033-opd2515-arm64-amp-edge-scheduler.patch.
+#
+# Why a separate bsd/dev file instead of sysctls inside osfmk/kern/sched_clutch.c:
+# osfmk does not pull in <sys/sysctl.h>; the handlers therefore live in BSD and call
+# the four lock-free accessors sched_clutch.c exports.
+#
+# Adds:
+#   - kern.opd2515_sched_bg_no_prime (RW int, root-only, default 1): runtime rollback
+#     of the placement-preference layer. Full rollback (also relaxing the boot-time
+#     Edge matrix gate) stays on boot-arg opd2515_bg_no_prime=0.
+#   - kern.opd2515_sched_amp (RD string): live policy state + per-cluster QoS
+#     occupancy; bg_on_prime=1 is the on-device failure signature for the policy.
+#
+# Verification on device:
+#   sysctl kern.opd2515_sched_amp        # expect bg_no_prime=1 bg_ready=1 bg_on_prime=0
+#   while :; do sysctl -n kern.opd2515_sched_amp; sleep 1; done   # under `yes >/dev/null`
+#                                        # niced to QOS background: qmask_p must never
+#                                        # show bit 0x01/0x02
+#   sudo sysctl -w kern.opd2515_sched_bg_no_prime=0               # rollback, no reboot
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -626,3 +626,4 @@ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk bound-checks
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk bound-checks
+ bsd/dev/sm8845_usbcon.c				standard
+ bsd/dev/sm8845_ufs.c				standard
++bsd/dev/opd2515_sched_policy.c			standard
+diff --git a/bsd/dev/opd2515_sched_policy.c b/bsd/dev/opd2515_sched_policy.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/opd2515_sched_policy.c
+@@ -0,0 +1,97 @@
++/*
++ * opd2515_sched_policy: sysctl surface for the OPPO Pad Mini (OPD2515 / SM8845P)
++ * AMP core-cluster placement policy that lives in osfmk/kern/sched_clutch.c
++ * (board patch 0033-opd2515-arm64-amp-edge-scheduler).
++ *
++ * Build prerequisite: the Edge scheduler (CONFIG_SCHED_EDGE, selected by
++ * __ARM_AMP__ in pexpert/pexpert/arm64/BCM2837.h together with boot-arg
++ * armcpu-edge=1 from board.toml). The four symbols below are only emitted by
++ * sched_clutch.c in that configuration.
++ *
++ *   kern.opd2515_sched_bg_no_prime (RW int)
++ *     1 = QoS utility/background threads are kept off the Prime cluster
++ *         (cpu6..7 @ 3.80 GHz). This is the default.
++ *     0 = runtime rollback of the placement-preference layer. The boot-time Edge
++ *         matrix gate (E->P no_spill for TH_BUCKET_SHARE_UT..BG) is deliberately
++ *         not re-programmed here, so with opd2515_amp_mode=1 this only restores
++ *         the pre-T4.4 behaviour; letting background work occupy Prime again
++ *         requires booting with opd2515_bg_no_prime=0.
++ *
++ *   kern.opd2515_sched_amp (RD string)
++ *     Live policy state plus per-cluster QoS occupancy, e.g.
++ *       amp_mode=1 amp_ready=1 bg_no_prime=1 bg_ready=1 p_pset=1 \
++ *       qmask_e=0x05 qmask_p=0x04 bg_on_prime=0
++ *     bg_on_prime is set when PERFCONTROL_CLASS_BACKGROUND (0x01) or
++ *     PERFCONTROL_CLASS_UTILITY (0x02) is observed running on a Prime CPU, i.e.
++ *     it is the on-device failure signature for this policy and must stay 0
++ *     for as long as bg_no_prime=1.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/errno.h>
++#include <libkern/libkern.h>
++
++/* Bit layout of opd2515_cluster_qos_mask(), see sched_clutch.c. */
++#define OPD_QOS_MASK_BG 0x01u /* PERFCONTROL_CLASS_BACKGROUND running on cluster */
++#define OPD_QOS_MASK_UT 0x02u /* PERFCONTROL_CLASS_UTILITY running on cluster */
++
++extern uint32_t opd2515_cluster_qos_mask(int cluster_id);
++extern void opd2515_sched_get_amp_status(uint32_t *mode, uint32_t *ready, uint32_t *p_pset);
++extern void opd2515_sched_get_bg_policy(uint32_t *enabled, uint32_t *ready);
++extern int opd2515_sched_set_bg_policy(uint32_t enabled);
++
++static int
++sysctl_opd2515_sched_bg_no_prime SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	uint32_t enabled = 0;
++	opd2515_sched_get_bg_policy(&enabled, NULL);
++
++	int val = (int)enabled;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (val != 0 && val != 1) {
++		return EINVAL;
++	}
++	if (opd2515_sched_set_bg_policy((uint32_t)val) != 0) {
++		return EINVAL;
++	}
++	printf("[sched_edge] OPD2515 bg_no_prime <- %d (sysctl)\n", val);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, opd2515_sched_bg_no_prime,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sysctl_opd2515_sched_bg_no_prime, "I",
++    "OPD2515: keep QoS background/utility threads off the Prime cluster (1=on, 0=off)");
++
++static int
++sysctl_opd2515_sched_amp SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t mode = 0, amp_ready = 0, p_pset = 0xffu;
++	uint32_t bg = 0, bg_ready = 0;
++
++	opd2515_sched_get_amp_status(&mode, &amp_ready, &p_pset);
++	opd2515_sched_get_bg_policy(&bg, &bg_ready);
++
++	const uint32_t qmask_e = opd2515_cluster_qos_mask(0);
++	const uint32_t qmask_p = (p_pset != 0xffu) ? opd2515_cluster_qos_mask((int)p_pset) : 0u;
++	const uint32_t bg_on_prime =
++	    ((qmask_p & (OPD_QOS_MASK_BG | OPD_QOS_MASK_UT)) != 0u) ? 1u : 0u;
++
++	char buf[192];
++	if (snprintf(buf, sizeof(buf),
++	    "amp_mode=%u amp_ready=%u bg_no_prime=%u bg_ready=%u p_pset=%u "
++	    "qmask_e=0x%02x qmask_p=0x%02x bg_on_prime=%u",
++	    mode, amp_ready, bg, bg_ready, p_pset, qmask_e, qmask_p, bg_on_prime) < 0) {
++		return EIO;
++	}
++	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, opd2515_sched_amp,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_opd2515_sched_amp, "A",
++    "OPD2515 AMP scheduler state; bg_on_prime must stay 0 while bg_no_prime=1");
