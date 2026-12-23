@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/installer/proto/state.schema.json",
+  "title": "OPD2515 installer state.json",
+  "description": "Installer state machine checkpoint. Two-phase storage: /tmp/state.json before the 'esp' step completes (tmpfs, wiped on power loss, so the installer is fully stateless until the first destructive write), then EFI/UniXNU/Installer/state.json on the ESP (p17). Written atomically (tmp + fsync + rename + dir fsync). NEVER contains secrets: no WiFi psk, no GitHub token.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "state.json schema version. A reader seeing a different value must report state.version_mismatch instead of guessing."
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "uuid4().hex of the install run. Preserved across resumes of the same install; a fresh state gets a new one."
+    },
+    "installer_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "installer.img version that created/last wrote this file; must equal hello.installer_version."
+    },
+    "created": { "$ref": "#/$defs/timestamp" },
+    "updated": { "$ref": "#/$defs/timestamp" },
+    "device": {
+      "type": "object",
+      "description": "Facts probed by the 'check' step. All fields nullable before probing.",
+      "properties": {
+        "model": {
+          "type": ["string", "null"],
+          "description": "e.g. OPD2515 / OP6548L1; GBL 'product' must be canoe."
+        },
+        "ufs_bytes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Total UFS capacity in bytes (not GiB) as reported by the whole-disk block device."
+        },
+        "slot": {
+          "type": ["string", "null"],
+          "enum": ["a", "b", null],
+          "description": "Current A/B slot suffix, lowercase, without underscore."
+        },
+        "battery_pct": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": ["model", "ufs_bytes", "slot", "battery_pct"],
+      "additionalProperties": false
+    },
+    "config": {
+      "type": "object",
+      "description": "User configuration, taken verbatim from start.config. On resume the persisted copy wins over a conflicting start.config.",
+      "properties": {
+        "data_gib": {
+          "type": ["integer", "null"],
+          "enum": [328, 150, 118, 86, null],
+          "description": "macOS data volume tier. NOT losslessly growable after the first --init-data; must be hard-confirmed in the UI."
+        },
+        "payload_source": {
+          "type": ["string", "null"],
+          "enum": ["github", "usb", "skip", null],
+          "description": "Where the user's own boot.img (private CI artifact) comes from."
+        },
+        "wifi": {
+          "type": ["object", "null"],
+          "description": "SSID only. The psk is passed once via wifi_join and is never written here.",
+          "properties": {
+            "ssid": { "type": "string" },
+            "saved": { "type": "boolean" }
+          },
+          "required": ["ssid"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["data_gib", "payload_source", "wifi"],
+      "additionalProperties": false
+    },
+    "steps": {
+      "type": "object",
+      "description": "One entry per STEP_ORDER id; all 9 keys always present.",
+      "properties": {
+        "check": { "$ref": "#/$defs/step" },
+        "probe": { "$ref": "#/$defs/step" },
+        "gpt": { "$ref": "#/$defs/step" },
+        "esp": { "$ref": "#/$defs/step" },
+        "shngroot": { "$ref": "#/$defs/step" },
+        "firmware": { "$ref": "#/$defs/step" },
+        "payload": { "$ref": "#/$defs/step" },
+        "selfimage": { "$ref": "#/$defs/step" },
+        "boot": { "$ref": "#/$defs/step" }
+      },
+      "required": ["check", "probe", "gpt", "esp", "shngroot", "firmware", "payload", "selfimage", "boot"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["version", "run_id", "installer_version", "created", "updated", "device", "config", "steps"],
+  "additionalProperties": false,
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC ISO-8601, second resolution. NOTE: in initramfs the RTC may be wrong; timestamps are diagnostic only and MUST NOT drive control flow."
+    },
+    "step": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["pending", "running", "done", "failed", "skipped"]
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Incremented each time run() is entered; verify()-shortcut completions do not count."
+        },
+        "started": { "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] },
+        "finished": { "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] },
+        "error": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$" },
+                "message": { "type": "string" },
+                "recoverable": { "type": "boolean" }
+              },
+              "required": ["code", "message", "recoverable"],
+              "additionalProperties": false
+            },
+            { "type": "null" }
+          ],
+          "description": "Last failure; kept after a successful retry only if status is still failed (cleared on done/skipped)."
+        },
+        "detail": {
+          "type": "object",
+          "description": "Step-owned free-form result payload (the dict returned by run(), or {\"verified\": true} when verify() short-circuited). Must be JSON-serializable and must never contain secrets.",
+          "additionalProperties": true
+        }
+      },
+      "required": ["status", "attempts", "started", "finished", "error", "detail"],
+      "additionalProperties": false
+    }
+  }
+}
