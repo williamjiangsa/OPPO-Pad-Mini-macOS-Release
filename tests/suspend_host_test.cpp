@@ -411,6 +411,12 @@ static void testDispSnapKeepScreenOff() {
     CHECK(beginOff(u, 0u, 0u, 55u) == kNop); // idempotent off
 }
 
+static void testNetPriorityBetweenDisplayAndStorage() {
+    CHECK(kOpdPrioNet == 40u);
+    CHECK(kOpdPrioDisplay < kOpdPrioNet);
+    CHECK(kOpdPrioNet < kOpdPrioStorage);
+}
+
 int main() {
     testFullOffOn();
     testPrepareFailRollback();
@@ -423,6 +429,7 @@ int main() {
     testFakeSleepZeroDriversAndStepSkip();
     testGpuSnapRestoreNotBlindOn();
     testDispSnapKeepScreenOff();
-    std::printf("suspend_host_test: ALL PASS (11/11 suites)\n");
+    testNetPriorityBetweenDisplayAndStorage();
+    std::printf("suspend_host_test: ALL PASS (12/12 suites)\n");
     return 0;
 }

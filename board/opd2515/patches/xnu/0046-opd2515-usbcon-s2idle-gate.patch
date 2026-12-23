@@ -1,0 +1,102 @@
+# s2idle USB console poll gate (package contract "usbcon" @ kOpdPrioNet=40).
+#
+# Cross-layer bridge: sm8845_usbcon.c exports sm8845_usbcon_set_s2idle() /
+# sm8845_usbcon_s2idle_busy(); Opd2515Suspend.cpp registers the driver and
+# calls them from prepare/off/on. Boot-arg opd-con-sleep=0 (default) parks
+# the poll thread on an event (1 s cap). =1 keeps a 250 ms debug poll.
+#
+# Screen-off pacing (0044) is unchanged: that path is Buttons sleep-paced,
+# not the s2idle contract.
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -55,6 +55,8 @@
+ void sm8845_usbcon_tap_char(char c);
+ void sm8845_usbcon_init(void);
+ int sm8845_usbcon_panic_poll(void);
++void sm8845_usbcon_set_s2idle(int on);
++uint32_t sm8845_usbcon_s2idle_busy(void);
+ 
+ /* ---- SM8845P / Alor hardware registers (capture/live.dts) ---- */
+ #define DWC_PA          0x0a60c000ULL   /* DWC3 global & device registers 0xc000..0xcfff */
+@@ -1917,7 +1919,42 @@
+  * host RX / auto-reconnect still resume within one tick. Runtime retunable via
+  * kern.opd2515_usbcon_paced_poll_ms (0=off) for bring-up A/B; no new boot-arg. */
+ static uint32_t usbcon_paced_poll_ms = 250u;
++/* s2idle contract (patch 0046): package Opd2515Suspend.cpp registers
++ * "usbcon" at kOpdPrioNet=40 and calls sm8845_usbcon_set_s2idle().
++ * opd-con-sleep=0 (default) parks the poll thread on an event (1 s cap so
++ * auto-reconnect still ticks). =1 keeps a 250 ms debug poll. */
++static volatile uint32_t usbcon_s2idle;
++static int usbcon_s2idle_evt;
++static uint32_t usbcon_con_sleep; /* boot-arg opd-con-sleep, default 0 */
++
++static void
++usbcon_con_sleep_init(void)
++{
++	static uint32_t once;
++	uint32_t v = 0u;
++	if (__atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++	(void)PE_parse_boot_argn("opd-con-sleep", &v, sizeof(v));
++	usbcon_con_sleep = (v != 0u) ? 1u : 0u;
++}
++
++void
++sm8845_usbcon_set_s2idle(int on)
++{
++	usbcon_con_sleep_init();
++	__atomic_store_n(&usbcon_s2idle, on ? 1u : 0u, __ATOMIC_SEQ_CST);
++	if (!on) {
++		thread_wakeup(&usbcon_s2idle_evt);
++	}
++}
+ 
++uint32_t
++sm8845_usbcon_s2idle_busy(void)
++{
++	return (ring_pending() != 0 || u.ep[P_IN].busy) ? 1u : 0u;
++}
++
+ void
+ sm8845_usbcon_set_quiet(uint32_t sec)
+ {
+@@ -2212,6 +2249,12 @@
+ 			    opd2515_buttons_is_sleep_paced() != 0 &&
+ 			    ring_pending() == 0 && !u.ep[P_IN].busy) {
+ 				ms = usbcon_paced_poll_ms;
++			}
++			/* s2idle: debug keep 250 ms, else pause (handled at delay). */
++			if (__atomic_load_n(&usbcon_s2idle, __ATOMIC_SEQ_CST) != 0u &&
++			    usbcon_con_sleep != 0u && ms <= 4u &&
++			    ring_pending() == 0 && !u.ep[P_IN].busy) {
++				ms = 250u;
+ 			}
+ 		}
+ 
+@@ -2251,7 +2294,15 @@
+ 				}
+ 			}
+ 		}
+-		delay_for_interval(ms, NSEC_PER_MSEC);
++		if (__atomic_load_n(&usbcon_s2idle, __ATOMIC_SEQ_CST) != 0u &&
++		    usbcon_con_sleep == 0u && n == 0u && moved == 0u &&
++		    ring_pending() == 0 && !u.ep[P_IN].busy) {
++			/* Park until contract on(), 1 s cap so auto-reconnect still ticks. */
++			assert_wait_timeout(&usbcon_s2idle_evt, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		} else {
++			delay_for_interval(ms, NSEC_PER_MSEC);
++		}
+ 	}
+ 	thread_terminate(current_thread());
+ }
+@@ -2267,6 +2318,7 @@
+ 		PE_halt_restart = sm8845_pe_halt_restart;
+ 	}
+ 
++	usbcon_con_sleep_init();
+ 	if (!PE_parse_boot_argn("usbcon", &u.level, sizeof(u.level)) || u.level == 0 || u.state != S_OFF) {
+ 		return;
+ 	}

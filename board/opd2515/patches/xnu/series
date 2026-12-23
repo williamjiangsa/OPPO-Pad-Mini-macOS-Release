@@ -40,3 +40,4 @@
 0043-opd2515-sched-bg-no-prime-sysctl.patch
 0044-opd2515-usbcon-screen-off-pacing.patch
 0045-opd2515-ufs-s2idle-gate.patch
+0046-opd2515-usbcon-s2idle-gate.patch
