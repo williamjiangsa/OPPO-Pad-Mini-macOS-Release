@@ -9,6 +9,31 @@
 
 using namespace opd2515_power;
 
+// Host mirror of Opd2515ThermalPower.cpp scmiFastSet() redundant-write skip (FC doorbell counter).
+struct ScmiFcHostStub {
+    uint32_t curLevel;
+    uint32_t curKhz;
+    uint32_t doorbells;
+
+    void seed(const ScmiPerfLevel &lvl) {
+        curLevel   = lvl.level;
+        curKhz     = lvl.khz;
+        doorbells  = 0u;
+    }
+};
+
+static bool scmiFastSetHostStub(ScmiFcHostStub &ds, const ScmiPerfLevel *levels, uint32_t idx) {
+    const uint32_t lvlVal = levels[idx].level;
+    const uint32_t khz    = levels[idx].khz;
+    if (ds.curLevel == lvlVal && ds.curKhz == khz) {
+        return true;
+    }
+    ds.doorbells++;
+    ds.curLevel = lvlVal;
+    ds.curKhz   = khz;
+    return true;
+}
+
 static void testTsensV2() {
     // Verify OPD2515 SM8845P exact 49-sensor topology (live.dts)
     uint32_t total = 0;
@@ -222,14 +247,28 @@ static void testCpuGovernorAndBoost() {
     CpuGovDomainState st = {};
     st.curIdx = 7u; // UEFI initial 1651.2 MHz
 
-    // 1. Idle drops to 384 MHz (idx 0) after 7 consecutive quiet 12 ms ticks (84 ms >= 80 ms)
-    for (int t = 0; t < 6; ++t) {
+    // 1. Idle drops to 384 MHz (idx 0) after kCpuGovQuietTicks consecutive quiet 12 ms ticks (~400 ms)
+    for (uint32_t t = 0u; t + 1u < kCpuGovQuietTicks; ++t) {
         assert(cpuGovStep(lvls, 25u, cfg, st, 20u, 450, 20u, 20u, 0u, false, false) == 7u);
     }
     assert(cpuGovStep(lvls, 25u, cfg, st, 20u, 450, 20u, 20u, 0u, false, false) == 0u);
 
     // 2. UI touch/swap immediately raises to UI Floor (1651.2 MHz = idx 7)
     assert(cpuGovStep(lvls, 25u, cfg, st, 50u, 450, 20u, 20u, 0u, true, false) == 7u);
+
+    // 2b. Per-domain UI floor: uiActive but busy < kCpuGovFloorBusyPm (5.0%) must NOT yank to UI floor.
+    st.curIdx = 0u;
+    const uint32_t belowFloorBusy = kCpuGovFloorBusyPm - 1u; // 4.9%
+    assert(cpuGovStep(lvls, 25u, cfg, st, belowFloorBusy, 450, 20u, 20u, 0u, true, false) < cfg.uiFloorIdx);
+    st.curIdx = 0u;
+    assert(cpuGovStep(lvls, 25u, cfg, st, kCpuGovFloorBusyPm, 450, 20u, 20u, 0u, true, false) == cfg.uiFloorIdx);
+
+    // 2c. scmiFastSet skip when target OPP already matches last issued level/kHz (host stub).
+    ScmiFcHostStub fc = {};
+    fc.seed(lvls[7u]);
+    assert(scmiFastSetHostStub(fc, lvls, 7u) && fc.doorbells == 0u);
+    assert(scmiFastSetHostStub(fc, lvls, 5u) && fc.doorbells == 1u);
+    assert(scmiFastSetHostStub(fc, lvls, 5u) && fc.doorbells == 1u);
 
     // 3. Heavy burst (>95% busy) while cool (55 C) unlocks Prime 3.80 GHz Boost (idx 24)!
     assert(cpuGovStep(lvls, 25u, cfg, st, 980u, 550, 20u, 20u, 0u, false, false) == 24u);
@@ -901,12 +940,12 @@ static void testWave4BBgCapPolicy() {
 static void testGov12msTickTimingContracts() {
     // Independent wall-time contracts for the 12 ms governor tick (`govThreadMain` 12 ms sleep,
     // aligned with `isBase100ms` every 8 ticks = 96 ms and shell refresh every 400 ticks = 4.8 s):
-    //   1. CPU governor downshift quiet hold >= 80 ms (7 x 12 ms = 84 ms, must NOT drop at 48 ms).
+    //   1. CPU governor downshift quiet hold >= kCpuGovQuietMs (kCpuGovQuietTicks x 12 ms, must NOT drop early).
     //   2. Predictive thermal ceiling look-ahead window ~100 ms (8 x 12 ms = 96 ms, must NOT evict at 60 ms).
     //   3. Die overtemp hard-shutdown debounce ~100 ms (8 x 12 ms = 96 ms, must NOT latch at 60 ms).
-    static constexpr uint64_t kTickMs = 12ULL;
+    static constexpr uint64_t kTickMs = kCpuGovTickMs;
 
-    // 1. CPU governor quiet hold >= 80 ms at 12 ms tick
+    // 1. CPU governor quiet hold >= kCpuGovQuietMs at 12 ms tick
     static constexpr uint32_t kPerfKhz[8] = {
         384000, 556800, 768000, 960000, 1152000, 1324800, 1497600, 1651200
     };
@@ -923,12 +962,12 @@ static void testGov12msTickTimingContracts() {
     CpuGovDomainState st = {};
     st.curIdx = 7u;
 
-    // Quiet ticks 1..6 (12..72 ms < 80 ms): MUST hold current OPP
-    for (uint32_t tick = 1u; tick <= 6u; ++tick) {
+    // Quiet ticks 1..(kCpuGovQuietTicks-1): MUST hold current OPP before full quiet-hold elapses
+    for (uint32_t tick = 1u; tick < kCpuGovQuietTicks; ++tick) {
         const uint32_t idx = cpuGovStep(lvls, 8u, cfg, st, 20u, 450, 7u, 7u, 0u, false, false);
-        assert(idx == 7u && (tick * kTickMs) < 80ULL);
+        assert(idx == 7u && (tick * kTickMs) < static_cast<uint64_t>(kCpuGovQuietMs));
     }
-    // Tick 7 (84 ms >= 80 ms): MUST drop to 384 MHz (idx 0)
+    // Tick kCpuGovQuietTicks (kCpuGovQuietTicks x 12 ms >= kCpuGovQuietMs): MUST drop to 384 MHz (idx 0)
     assert(cpuGovStep(lvls, 8u, cfg, st, 20u, 450, 7u, 7u, 0u, false, false) == 0u);
 
     // 2. Predictive thermal ceiling ~100 ms look-ahead window at 12 ms tick
