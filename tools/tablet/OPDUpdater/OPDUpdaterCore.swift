@@ -197,6 +197,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
     public var components: [OPDOtaComponent]
     public var companions: [OPDOtaCompanion]
     public var sourceBuild: OPDOtaSourceBuild?
+    public var installer: OPDOtaInstaller?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -217,6 +218,7 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         case components
         case companions
         case sourceBuild = "source_build"
+        case installer
     }
 
     public init(
@@ -237,7 +239,8 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         changelogMd: String = "",
         components: [OPDOtaComponent] = [],
         companions: [OPDOtaCompanion] = [],
-        sourceBuild: OPDOtaSourceBuild? = nil
+        sourceBuild: OPDOtaSourceBuild? = nil,
+        installer: OPDOtaInstaller? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.otaMode = otaMode
@@ -257,6 +260,30 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.components = components
         self.companions = companions
         self.sourceBuild = sourceBuild
+        self.installer = installer
+    }
+}
+
+/// Optional top-level OTA manifest section for the on-tablet installer.img resident on ESP.
+/// Missing section must decode as nil so legacy manifests stay compatible.
+public struct OPDOtaInstaller: Codable, Equatable, Sendable {
+    public var version: String
+    public var sha256: String
+    public var sizeBytes: UInt64
+    public var minProto: Int
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case sha256
+        case sizeBytes = "size_bytes"
+        case minProto = "min_proto"
+    }
+
+    public init(version: String, sha256: String, sizeBytes: UInt64, minProto: Int = 1) {
+        self.version = version
+        self.sha256 = sha256
+        self.sizeBytes = sizeBytes
+        self.minProto = minProto
     }
 }
 
@@ -1409,5 +1436,163 @@ public enum OPDCommitDecision: Equatable, Sendable {
             )
         }
         return .deferUntilTargetBoot
+    }
+}
+
+// MARK: - ESP-resident installer.img (independent of boot.img / next-slot OTA)
+
+public enum OPDInstallerResidentError: Error, LocalizedError, Equatable {
+    case missingSource
+    case sizeMismatch(expected: UInt64, actual: UInt64)
+    case hashMismatch(expected: String, actual: String)
+    case io(String)
+    case unsupportedProto(Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingSource:
+            return "installer.img source is missing"
+        case .sizeMismatch(let exp, let act):
+            return "installer.img size mismatch: expected \(exp) got \(act)"
+        case .hashMismatch(let exp, let act):
+            return "installer.img SHA-256 mismatch: expected \(exp.prefix(16)) got \(act.prefix(16))"
+        case .io(let msg):
+            return msg
+        case .unsupportedProto(let n):
+            return "installer min_proto \(n) is newer than this updater supports"
+        }
+    }
+}
+
+public enum OPDInstallerResidentOutcome: Equatable, Sendable {
+    case skippedNoSection
+    case skippedSameVersion(String)
+    case updated(from: String?, to: String)
+}
+
+public enum OPDInstallerResident {
+    public static let assetName = "installer.img"
+    public static let directoryName = "installer"
+    public static let imageFileName = "installer.img"
+    public static let stagingFileName = "installer.img.new"
+    public static let releaseFileName = "installer-release.json"
+    public static let supportedMinProto = 1
+
+    public static func imageURL(espRoot: URL) -> URL {
+        espRoot.appendingPathComponent(directoryName, isDirectory: true)
+            .appendingPathComponent(imageFileName, isDirectory: false)
+    }
+
+    public static func stagingURL(espRoot: URL) -> URL {
+        espRoot.appendingPathComponent(directoryName, isDirectory: true)
+            .appendingPathComponent(stagingFileName, isDirectory: false)
+    }
+
+    public static func releaseURL(espRoot: URL) -> URL {
+        espRoot.appendingPathComponent(directoryName, isDirectory: true)
+            .appendingPathComponent(releaseFileName, isDirectory: false)
+    }
+
+    /// Reads `installer/installer-release.json`. Missing or unreadable file = not installed.
+    public static func installedVersion(at espRoot: URL, fileManager fm: FileManager = .default) -> String? {
+        let url = releaseURL(espRoot: espRoot)
+        guard fm.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let rec = try? JSONDecoder().decode(OPDOtaInstaller.self, from: data)
+        else {
+            return nil
+        }
+        let ver = rec.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ver.isEmpty ? nil : ver
+    }
+
+    /// Apply a resident installer update onto an already-resolved ESP root (mock dir or mount).
+    /// `manifest.installer == nil` is a no-op and never touches the filesystem.
+    public static func apply(
+        manifest: OPDOtaManifest,
+        espRoot: URL,
+        sourceImage: URL?,
+        fileManager fm: FileManager = .default
+    ) throws -> OPDInstallerResidentOutcome {
+        guard let spec = manifest.installer else {
+            return .skippedNoSection
+        }
+        if spec.minProto > supportedMinProto {
+            throw OPDInstallerResidentError.unsupportedProto(spec.minProto)
+        }
+        let current = installedVersion(at: espRoot, fileManager: fm)
+        if current == spec.version {
+            return .skippedSameVersion(spec.version)
+        }
+
+        guard let sourceImage, fm.fileExists(atPath: sourceImage.path) else {
+            throw OPDInstallerResidentError.missingSource
+        }
+
+        let dir = espRoot.appendingPathComponent(directoryName, isDirectory: true)
+        let imgURL = imageURL(espRoot: espRoot)
+        let newURL = stagingURL(espRoot: espRoot)
+        let jsonURL = releaseURL(espRoot: espRoot)
+
+        func cleanupNew() {
+            try? fm.removeItem(at: newURL)
+        }
+
+        do {
+            let srcSize = try fileSize(sourceImage, fileManager: fm)
+            if srcSize != spec.sizeBytes {
+                throw OPDInstallerResidentError.sizeMismatch(expected: spec.sizeBytes, actual: srcSize)
+            }
+            let srcSha = try OPDOtaCrypto.sha256Hex(fileURL: sourceImage)
+            if srcSha.lowercased() != spec.sha256.lowercased() {
+                throw OPDInstallerResidentError.hashMismatch(expected: spec.sha256, actual: srcSha)
+            }
+
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: newURL.path) {
+                try fm.removeItem(at: newURL)
+            }
+            try fm.copyItem(at: sourceImage, to: newURL)
+
+            let newSize = try fileSize(newURL, fileManager: fm)
+            if newSize != spec.sizeBytes {
+                cleanupNew()
+                throw OPDInstallerResidentError.sizeMismatch(expected: spec.sizeBytes, actual: newSize)
+            }
+            let newSha = try OPDOtaCrypto.sha256Hex(fileURL: newURL)
+            if newSha.lowercased() != spec.sha256.lowercased() {
+                cleanupNew()
+                throw OPDInstallerResidentError.hashMismatch(expected: spec.sha256, actual: newSha)
+            }
+
+            if fm.fileExists(atPath: imgURL.path) {
+                _ = try fm.replaceItemAt(imgURL, withItemAt: newURL)
+            } else {
+                try fm.moveItem(at: newURL, to: imgURL)
+            }
+            if fm.fileExists(atPath: newURL.path) {
+                try? fm.removeItem(at: newURL)
+            }
+
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let jsonData = try enc.encode(spec)
+            try jsonData.write(to: jsonURL, options: .atomic)
+            return .updated(from: current, to: spec.version)
+        } catch let e as OPDInstallerResidentError {
+            cleanupNew()
+            throw e
+        } catch {
+            cleanupNew()
+            throw OPDInstallerResidentError.io(error.localizedDescription)
+        }
+    }
+
+    private static func fileSize(_ url: URL, fileManager fm: FileManager) throws -> UInt64 {
+        let attrs = try fm.attributesOfItem(atPath: url.path)
+        if let n = attrs[.size] as? NSNumber {
+            return n.uint64Value
+        }
+        throw OPDInstallerResidentError.io("cannot read size of \(url.lastPathComponent)")
     }
 }

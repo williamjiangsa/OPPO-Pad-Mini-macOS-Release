@@ -555,6 +555,32 @@ private func testVrootContentDigestAndLocalOwnerKeyCompatibility() {
     }
 }
 
+private func testInstallerManifestOptionalDecode() {
+    let legacyJSON = Data("""
+    {"schema_version":1,"release":"v0.5.2","channel":"stable","published_at":"t","git_sha":"abc","abi_epoch":1,"breaking_level":"none","min_updater_version":"1.0.0","min_efi_version":"","required_root_vroot_sha256":"aa","required_firmware":[],"kernel_args":"","changelog_md":"","components":[],"companions":[]}
+    """.utf8)
+    do {
+        let legacy = try JSONDecoder().decode(OPDOtaManifest.self, from: legacyJSON)
+        expect(legacy.installer == nil, "legacy manifest without installer key must decode installer == nil")
+        expect(legacy.release == "v0.5.2", "legacy release preserved")
+    } catch {
+        expect(false, "legacy manifest without installer must still decode: \(error)")
+    }
+
+    let withJSON = Data("""
+    {"schema_version":1,"release":"v0.6.0","channel":"stable","published_at":"t","git_sha":"abc","abi_epoch":1,"breaking_level":"none","min_updater_version":"1.0.0","min_efi_version":"","required_root_vroot_sha256":"aa","required_firmware":[],"kernel_args":"","changelog_md":"","components":[],"companions":[],"installer":{"version":"1.2.0","sha256":"deadbeefcafebabe","size_bytes":4096,"min_proto":1}}
+    """.utf8)
+    do {
+        let withInst = try JSONDecoder().decode(OPDOtaManifest.self, from: withJSON)
+        expect(withInst.installer?.version == "1.2.0", "installer.version")
+        expect(withInst.installer?.sha256 == "deadbeefcafebabe", "installer.sha256")
+        expect(withInst.installer?.sizeBytes == 4096, "installer.size_bytes")
+        expect(withInst.installer?.minProto == 1, "installer.min_proto")
+    } catch {
+        expect(false, "manifest with installer section must decode: \(error)")
+    }
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -566,6 +592,7 @@ struct OtaUpdaterSwiftTestMain {
         testDeferredCommitAndRollbackStateMachine()
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
-        print("PASS: ota_updater_swift_test (8/8 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility 100% GREEN)")
+        testInstallerManifestOptionalDecode()
+        print("PASS: ota_updater_swift_test (9/9 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, optional installer section decode 100% GREEN)")
     }
 }

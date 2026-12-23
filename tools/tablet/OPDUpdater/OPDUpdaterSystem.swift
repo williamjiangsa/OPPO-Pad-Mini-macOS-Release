@@ -1363,11 +1363,97 @@ public final class OPDUpdaterEngine {
         state.lastRollback = nil
         try OPDSystemProbe.saveState(state)
 
+        if manifest.installer != nil {
+            onProgress?(OPDProgressEvent(stage: "installer", message: "更新 ESP 驻留安装环境…", fraction: 0.97))
+            let localImg = localPkg?.assetLocalURLs[OPDInstallerResident.assetName]
+                ?? fetchedAssets[OPDInstallerResident.assetName]
+            _ = try updateResidentInstaller(
+                manifest: manifest,
+                assetUrls: checkRes.assetUrls,
+                localImage: localImg,
+                onProgress: onProgress
+            )
+        }
+
         let doneMsg = hasKernelPayload
             ? "next 槽位准备就绪，重启后将自动试飞新版本。"
             : "开源组件更新已完成。"
         onProgress?(OPDProgressEvent(stage: "done", message: doneMsg, fraction: 1.0))
         return status()
+    }
+
+    /// Independent of boot.img / next-slot writes. No-op when `manifest.installer` is absent.
+    @discardableResult
+    public static func updateResidentInstaller(
+        manifest: OPDOtaManifest,
+        assetUrls: [String: String] = [:],
+        localImage: URL? = nil,
+        onProgress: ((OPDProgressEvent) -> Void)? = nil
+    ) throws -> OPDInstallerResidentOutcome {
+        guard let spec = manifest.installer else {
+            return .skippedNoSection
+        }
+
+        if let peek = peekEspRoot(),
+           OPDInstallerResident.installedVersion(at: peek) == spec.version {
+            return .skippedSameVersion(spec.version)
+        }
+
+        var downloaded: URL?
+        defer {
+            if let downloaded {
+                try? FileManager.default.removeItem(at: downloaded)
+            }
+        }
+        let source: URL
+        if let localImage, FileManager.default.fileExists(atPath: localImage.path) {
+            source = localImage
+        } else if let urlStr = assetUrls[OPDInstallerResident.assetName], let url = URL(string: urlStr) {
+            onProgress?(OPDProgressEvent(stage: "installer", message: "下载 installer.img…", fraction: 0.97))
+            let dst = FileManager.default.temporaryDirectory
+                .appendingPathComponent("opd-installer-\(UUID().uuidString).img")
+            try OPDGitHubReleaseClient.downloadFileSync(url: url, to: dst, expectedSize: spec.sizeBytes)
+            downloaded = dst
+            source = dst
+        } else {
+            throw OPDUpdaterSysError.invalidPackage("Missing \(OPDInstallerResident.assetName) in release assets")
+        }
+
+        do {
+            return try OPDEspMountSession.withMountedESP(writable: true) { mnt in
+                try OPDInstallerResident.apply(manifest: manifest, espRoot: mnt, sourceImage: source)
+            }
+        } catch let err as OPDInstallerResidentError {
+            throw mapInstallerError(err)
+        }
+    }
+
+    /// Prefer mock dir / already-mounted UNIXNU_ESP (same order as `OPDSystemProbe.findEspBsdDevice`).
+    private static func peekEspRoot() -> URL? {
+        if let mock = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"], !mock.isEmpty {
+            return URL(fileURLWithPath: mock, isDirectory: true)
+        }
+        let vol = URL(fileURLWithPath: "/Volumes/UNIXNU_ESP", isDirectory: true)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: vol.path, isDirectory: &isDir), isDir.boolValue {
+            return vol
+        }
+        return nil
+    }
+
+    private static func mapInstallerError(_ err: OPDInstallerResidentError) -> OPDUpdaterSysError {
+        switch err {
+        case .missingSource:
+            return .invalidPackage("Missing installer.img source for resident update")
+        case .sizeMismatch(let exp, let act):
+            return .invalidPackage("installer.img size mismatch: expected \(exp) got \(act)")
+        case .hashMismatch(let exp, let act):
+            return .hashMismatch(OPDInstallerResident.assetName, expected: exp, actual: act)
+        case .io(let msg):
+            return .stateInvalid("installer.img update failed: \(msg)")
+        case .unsupportedProto(let n):
+            return .invalidPackage("installer min_proto \(n) is unsupported")
+        }
     }
 
     public static func verifyBundleSignature(at bundleURL: URL, expectedTeamID: String) throws {
