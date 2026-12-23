@@ -288,6 +288,82 @@ static void testSingleStepObservesSuspended() {
     CHECK(s.state == kAwake);
 }
 
+static void testFakeSleepSkipPlatform() {
+    CHECK(seqComputeSkipPlatform(0u, 0u) == 1u);
+    CHECK(seqComputeSkipPlatform(0u, 1u) == 1u);
+    CHECK(seqComputeSkipPlatform(3u, 0u) == 1u);
+    CHECK(seqComputeSkipPlatform(3u, 1u) == 0u);
+
+    FakeClock clk = { 0 };
+    Sequencer s;
+    seqInit(s, clkNow, &clk, 200u);
+    uint32_t plat = 0;
+    s.enterPlatformSleep = platformOk;
+    s.plat = &plat;
+    s.skipPlatform = seqComputeSkipPlatform(2u, 0u); // stub
+
+    Mock gpu, ufs, sink;
+    std::memset(&sink, 0, sizeof(sink));
+    gLogSink = &sink;
+    resetMock(gpu, "gpu", &clk);
+    resetMock(ufs, "ufs", &clk);
+    CHECK(seqRegister(s, mkDrv(gpu, kOpdPrioLeaf)) == 0);
+    CHECK(seqRegister(s, mkDrv(ufs, kOpdPrioStorage)) == 0);
+
+    CHECK(seqRun(s, false) == 0);
+    CHECK(s.state == kAwake);
+    CHECK(s.endReason == 3u); // fake
+    CHECK(std::strcmp(seqEndName(s.endReason), "fake") == 0);
+    CHECK(plat == 0u); // enterPlatformSleep must not run
+    CHECK(gpu.offN == 1u && ufs.offN == 1u);
+    CHECK(gpu.onN == 1u && ufs.onN == 1u);
+    CHECK(gpu.power == kOpdPowerOn && ufs.power == kOpdPowerOn);
+    CHECK(sink.logN == 6u); // 2 prep + 2 off + 2 on, no platform
+    CHECK(std::strcmp(sink.log[0], "gpu.prepare") == 0);
+    CHECK(std::strcmp(sink.log[2], "gpu.off") == 0);
+    CHECK(std::strcmp(sink.log[4], "ufs.on") == 0);
+    CHECK(std::strcmp(sink.log[5], "gpu.on") == 0);
+    gLogSink = nullptr;
+}
+
+static void testFakeSleepZeroDriversAndStepSkip() {
+    FakeClock clk = { 0 };
+    Sequencer s;
+    seqInit(s, clkNow, &clk, 200u);
+    uint32_t plat = 0;
+    s.enterPlatformSleep = platformOk;
+    s.plat = &plat;
+    s.skipPlatform = seqComputeSkipPlatform(0u, 0u);
+
+    CHECK(seqRun(s, false) == 0);
+    CHECK(s.state == kAwake);
+    CHECK(s.n == 0u);
+    CHECK(s.endReason == 3u);
+    CHECK(plat == 0u);
+    CHECK(s.prepared == 0u && s.offed == 0u && s.resumed == 0u);
+
+    // Step-level: last off → Resuming, never Suspended, platform untouched.
+    Sequencer t;
+    seqInit(t, clkNow, &clk, 200u);
+    uint32_t plat2 = 0;
+    t.enterPlatformSleep = platformOk;
+    t.plat = &plat2;
+    t.skipPlatform = 1u;
+    Mock a;
+    resetMock(a, "a", &clk);
+    CHECK(seqRegister(t, mkDrv(a, 10)) == 0);
+    CHECK(seqBegin(t, false) == 0);
+    CHECK(seqStep(t) == 0); // prepare
+    CHECK(seqStep(t) == 0); // off
+    CHECK(seqStep(t) == 0); // skip Suspended → Resuming
+    CHECK(t.state == kResuming);
+    CHECK(t.endReason == 3u);
+    CHECK(plat2 == 0u);
+    CHECK(seqStep(t) == 0); // on
+    CHECK(t.state == kAwake);
+    CHECK(a.power == kOpdPowerOn);
+}
+
 int main() {
     testFullOffOn();
     testPrepareFailRollback();
@@ -296,6 +372,8 @@ int main() {
     testTimeoutAccounting();
     testBusyAndDupAndPlatformFail();
     testSingleStepObservesSuspended();
-    std::printf("suspend_host_test: ALL PASS (7/7 suites)\n");
+    testFakeSleepSkipPlatform();
+    testFakeSleepZeroDriversAndStepSkip();
+    std::printf("suspend_host_test: ALL PASS (9/9 suites)\n");
     return 0;
 }

@@ -9,22 +9,29 @@
 extern "C" {
 #endif
 
-// Registers `pm suspendlist` / `pm suspend dryrun`. Must be called from an
-// existing init path (see report: Opd2515Rproc.cpp after opd2515_lpm_init).
+// Registers `pm suspendlist` / `pm suspend dryrun` / `pm sleep status`.
+// Must be called from an existing init path (Opd2515Rproc.cpp after opd2515_lpm_init).
 void opd2515_suspend_init(void);
 
 // Opt-in. Returns 0 on success, <0 if table full / duplicate / not Awake.
 int opd2515_power_register(const Opd2515PowerDriver *d);
 
-// Wake source hook (power button / hall lid later). Safe from IRQ context
-// in the sense that it only sets a flag the sequencer samples between steps.
+// Wake source hook (power button / hall lid later, and IOPM HasPoweredOn).
+// Safe from IRQ context: only sets a flag the sequencer samples between steps.
 void opd2515_suspend_request_cancel(void);
 
 int      opd2515_suspend_dryrun(void);
-int      opd2515_suspend_go(void); // prepare+off+stub platform sleep+on
+int      opd2515_suspend_go(void); // prepare+off; platform or fake-sleep rollback; on
 uint8_t  opd2515_suspend_state(void);
 uint32_t opd2515_suspend_driver_count(void);
 int      opd2515_suspend_copy_fail(Opd2515SuspendFail *out);
+
+// 1 when boot-arg opd-sleep-en=1 (macOS sleep → sequencer). Default 0.
+uint32_t opd2515_suspend_sleep_enabled(void);
+
+// Flip to 1 when enterPlatformSleep is replaced with real SS3 + PMIC RTC WDT.
+// Until then suspend_go() fake-sleeps (prepare/off → immediate Resuming).
+void opd2515_suspend_set_platform_live(uint32_t live);
 
 // STUB — see Opd2515Suspend.cpp for the fill-in contract (SS3 + PMIC RTC WDT).
 int opd2515_enter_platform_sleep(void);

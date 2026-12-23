@@ -7,10 +7,16 @@
 //   Awake ──begin──► Preparing ──all prepare+off + platform──► Suspended
 //                                          │                        │
 //                          prepare fail / wake / dry-run            │
-//                                          ▼                        ▼
-//                                    Cancelling ◄──────────── Resuming
-//                                          │                        │
-//                                          └────────► Awake ◄───────┘
+//                                          ▼                        │
+//                                    Cancelling                      │
+//                                          │     skipPlatform=1      │
+//                                          │     (n==0 or stub)      │
+//                                          │            ▼            ▼
+//                                          └────────► Awake ◄── Resuming
+//
+// skipPlatform: after the last off(), jump to Resuming without enterPlatformSleep
+// (fake-sleep full rollback). Used when no drivers are registered or the
+// platform hook is still the SS3 stub — so enabling opd-sleep-en cannot hang.
 //
 // Off order: priority ASC, then registration index ASC (leaves first).
 // On / cancel order: reverse of off order among drivers that completed prepare.
@@ -48,6 +54,21 @@ inline const char *seqStateName(uint8_t st) {
     }
 }
 
+inline const char *seqEndName(uint8_t reason) {
+    switch (reason) {
+        case 0: return "slept";
+        case 1: return "cancel";
+        case 2: return "fail";
+        case 3: return "fake";
+        default: return "?";
+    }
+}
+
+// Fake-sleep guard: no registered drivers, or enterPlatformSleep is still a stub.
+inline uint8_t seqComputeSkipPlatform(uint8_t n, uint8_t platformLive) {
+    return (n == 0u || platformLive == 0u) ? 1u : 0u;
+}
+
 struct Sequencer {
     uint8_t  state;
     uint8_t  dryRun;
@@ -57,7 +78,8 @@ struct Sequencer {
     uint8_t  prepared;   // # of successful prepare() in off-order
     uint8_t  offed;      // # of successful off() in off-order
     uint8_t  resumed;    // # of on() issued during resume/cancel
-    uint8_t  endReason;  // 0=slept+resumed, 1=cancelled, 2=failed
+    uint8_t  skipPlatform; // 1 = after last off(), Resuming without platform sleep
+    uint8_t  endReason;  // 0=slept+resumed, 1=cancelled, 2=failed, 3=fake-sleep rollback
     uint32_t stepTimeoutMs;
     uint32_t failCount;
     Opd2515PowerDriver slot[kMaxDrivers];
@@ -234,6 +256,14 @@ inline int seqStep(Sequencer &s) {
                 if (rc == 0) return 0;
                 seqEnterCancelling(s, 2u);
                 return rc;
+            }
+            if (s.skipPlatform) {
+                // Fake sleep: prepare+off ran; skip the stub platform hook and
+                // roll back through on() immediately so this path cannot hang.
+                s.state = kResuming;
+                s.resumed = 0u;
+                s.endReason = 3u;
+                return 0;
             }
             s.state = kSuspended;
             return 0;
