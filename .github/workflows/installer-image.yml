@@ -1,0 +1,124 @@
+# OPD2515 tablet installer.img CI
+# - quick-check: always-on pins + Python installer unit gates (no vendor download).
+# - full-build: optional/tag-only vendor fetch stage (--stage fetch); not a full GKI image build.
+# - release: tag-only placeholder for signed GitHub Release (installer.img + OTA manifest hook).
+
+name: Installer Image (Pins, Fetch, Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_build:
+        description: Run vendor fetch stage (--stage fetch) on ubuntu-latest
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "installer-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-image-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quick-check:
+    name: Pins & installer Python gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (shallow, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify installer pins (no download)
+        run: python3 installer/build/installer-build --check-pins-only
+
+      - name: Installer Python unit tests
+        run: |
+          python3 -m unittest \
+            tests.test_installer_build_manifest \
+            tests.test_installer_fetch \
+            tests.test_installer_devflow \
+            -v
+
+  full-build:
+    name: Vendor fetch stage (partial build)
+    needs: quick-check
+    if: >-
+      startsWith(github.ref, 'refs/tags/installer-v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.full_build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout (shallow, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install cross-build dependencies (placeholder)
+        run: |
+          set -euo pipefail
+          # TODO: GKI kernel + initramfs full compile needs a large self-hosted builder;
+          # public ubuntu-latest runners will likely time out on Image+initramfs link.
+          # This job intentionally stops at `installer-build --stage fetch` until M0/M3
+          # pins a hosted builder or remote cache for the kernel stage.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git make gcc g++ xz-utils zstd
+
+      - name: Fetch pinned vendor sources (--stage fetch)
+        run: |
+          set -euo pipefail
+          mkdir -p installer/build/out
+          python3 installer/build/installer-build --stage fetch \
+            2>&1 | tee installer/build/out/fetch-check.log
+
+      - name: Upload fetch verification log
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-fetch-log-${{ github.run_id }}
+          path: installer/build/out/fetch-check.log
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Release placeholder (tag + signed manifest)
+    needs: full-build
+    if: startsWith(github.ref, 'refs/tags/installer-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout (shallow, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Placeholder — signed Release not automated yet
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          echo "Tag ${TAG}: installer.img release is intentionally not published from CI yet."
+          echo "Required manual/ follow-up pipeline:"
+          echo "  1) Build installer.img on self-hosted builder (full GKI + initramfs)."
+          echo "  2) Register SHA-256 via scripts/build_ota_manifest.py --installer-img ... --installer-version ..."
+          echo "  3) Attach installer.img + manifest.json + manifest.json.sig to the GitHub Release for ${TAG}."
+          # TODO: gh release create/upload once full-build produces installer.img artifact.
