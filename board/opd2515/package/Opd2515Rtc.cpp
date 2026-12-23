@@ -465,6 +465,31 @@ extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadbac
     return 0;
 }
 
+// Strictly READ-ONLY accessor for the PMK8550 rtc@6100 hardware seconds counter
+// (PPID 0x061, reg 0x48..0x4b, dual-read stabilised). Phase C platform sleep uses it as
+// a time reference that does NOT depend on the CPU timebase surviving CL5/SS3, so the
+// real slept duration can be cross-checked against mach_absolute_time().
+//
+// Deliberately does NOT go through rtcClockRead(): no wall-clock offset cell read, and
+// no kStageRtcReady forensics mark, so it is cheap enough to call at suspend entry/exit.
+// There is no alarm-programming counterpart: rtc@6100 reports chnl_owner ee=0x4, i.e.
+// the arbiter does NOT grant APPS EE0 a write channel for this peripheral, so a PMIC RTC
+// alarm cannot be armed from here at all (see Opd2515PlatformSleep.cpp watchdog note).
+extern "C" int opd2515_rtc_read_hw_seconds(uint32_t *outSec) {
+    if (!outSec) return -1;
+    rtcLock();
+    if (!ensureProbedLocked()) {
+        rtcUnlock();
+        return -2;
+    }
+    uint32_t sec = 0u;
+    const int rc = readRtcSecStableLocked(&sec, nullptr);
+    rtcUnlock();
+    if (rc != 0) return rc;
+    *outSec = sec;
+    return 0;
+}
+
 // Serialized, strictly whitelisted 4-byte LE write to the sleep-forensics cells
 // (0xac / 0xb0 / 0xb4 only) for Opd2515SleepForensics.cpp. Shares rtcLock() so APID 583
 // is never raced against the RTC cell at 0xbc or the Boot Guard cell at 0xb8.

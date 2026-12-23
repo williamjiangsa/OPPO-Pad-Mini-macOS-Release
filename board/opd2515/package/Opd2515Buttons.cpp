@@ -886,6 +886,32 @@ extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason) {
     applyScreenOffState(off != 0, reason);
 }
 
+// Phase C platform sleep (Opd2515PlatformSleep.cpp) wake-source read.
+//
+// Strictly read-only: one SPMI v8 Observer OP_EXT_READL per peripheral, zero writes,
+// no state mutated here beyond the discovery cache. Returns 0 and fills `outMask`
+// (bit0 Power, bit1 VolUp, bit2 VolDown, already swap-corrected) when at least one
+// peripheral answered; -1 when the observer channel is dead, in which case *outMask
+// is left at 0 so a failed read can never be mistaken for a key press (PON bits are
+// active HIGH and the PM8550 GPIO bit is active LOW, so a failed read decodes to
+// "nothing pressed" by construction).
+//
+// Safe to call from the platform-sleep poll loop at 100..200 ms while the rest of the
+// driver stack is off; `discoverButtonsReadOnly()` is idempotent and already done.
+extern "C" int opd2515_buttons_read_live_mask(uint32_t *outMask) {
+    if (!outMask) return -1;
+    *outMask = 0u;
+    discoverButtonsReadOnly();
+    if (gBtn.ponApid < 0 && gBtn.volDownApid < 0) return -1;
+    uint8_t pon = 0, gpio = 0xff;
+    int rcP = 0, rcG = 0;
+    const uint32_t mask = readLiveMask(pon, gpio, rcP, rcG);
+    const bool anyOk = (gBtn.ponApid >= 0 && rcP == 0) || (gBtn.volDownApid >= 0 && rcG == 0);
+    if (!anyOk) return -1;
+    *outMask = mask;
+    return 0;
+}
+
 extern "C" int opd2515_buttons_is_screen_off(void) {
     return __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
