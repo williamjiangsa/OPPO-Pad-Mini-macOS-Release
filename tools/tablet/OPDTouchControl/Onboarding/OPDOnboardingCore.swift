@@ -244,3 +244,21 @@ public struct OPDOnboardingSharedState: Codable, Equatable, Sendable {
         return try? JSONDecoder().decode(OPDOnboardingSharedState.self, from: data)
     }
 }
+
+/// Silent first-run tasks (not UI screens). Implementations live in sibling Onboarding files.
+/// `runAll()` is a no-op until a sibling calls `register` (keeps this file independently compilable).
+public enum OPDOnboardingBackgroundTasks {
+    public static let firmwareImportStepID = "firmware-import"
+    public static let registeredIDs: [String] = ["firmware-import"]
+    public static var runners: [String: () -> Void] = [:]
+
+    public static func register(id: String, run: @escaping () -> Void) {
+        runners[id] = run
+    }
+
+    public static func runAll() {
+        for id in registeredIDs {
+            runners[id]?()
+        }
+    }
+}

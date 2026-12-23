@@ -7,8 +7,11 @@ HTTP Range requests, never downloading unrelated IPSW members) and verifies EVER
 image SHA-256 and per-4KiB `.vroot` hash table SHA-256 against the exact policy
 manifests embedded in `opd2515-macos-27.3-boot.img`.
 
-Zero third-party Python dependencies. Strictly host-side: NEVER flashes or writes
-to any connected tablet or physical block device.
+Zero third-party Python dependencies. Host-side default NEVER flashes or writes
+to any connected tablet or physical block device (`--out` is always a regular
+file). On-tablet Linux installer streaming to the `unixnu` partition is opt-in
+only via `--out-blockdev` + `--allow-blockdev` (refused unless platform is
+Linux AND sysfs `partname` is `unixnu`).
 
 Layout produced (1 MiB aligned, matching Opd2515RootWindows.cpp):
   0x000000  SHNGROOT v2 manifest (4096 B, manifest SHA-256 at 4064..4096), zero-padded to 1 MiB
@@ -34,6 +37,8 @@ import platform
 import plistlib
 import re
 import shutil
+import signal
+import stat as stat_mod
 import struct
 import subprocess
 import sys
@@ -103,8 +108,40 @@ class BuildError(RuntimeError):
     pass
 
 
+# When --progress-ndjson is on, human logs go to stderr so stdout stays NDJSON-only.
+_PROGRESS_NDJSON = False
+UNIXNU_PARTNAME = "unixnu"
+RESUME_STATE_VERSION = 1
+SPOT_CHECK_BLOCKS = 16
+BLOCKDEV_SECTOR = 512
+
+
 def log(msg: str) -> None:
-    print(f"[shngroot] {msg}", flush=True)
+    stream = sys.stderr if _PROGRESS_NDJSON else sys.stdout
+    print(f"[shngroot] {msg}", flush=True, file=stream)
+
+
+def emit_progress(
+    enabled: bool,
+    stage: str,
+    message: str,
+    fraction: float,
+    bytes_done: int = 0,
+    bytes_total: int = 0,
+) -> None:
+    """NDJSON progress event aligned with scripts/ota_local_build.py emit_progress."""
+    if not enabled:
+        return
+    ev = {
+        "type": "progress",
+        "stage": stage,
+        "message": message,
+        "fraction": max(0.0, min(1.0, float(fraction))),
+        "bytesDone": int(bytes_done),
+        "bytesTotal": int(bytes_total),
+    }
+    sys.stdout.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stdout.flush()
 
 
 def sha256_file(path: Path) -> str:
@@ -132,6 +169,376 @@ IPSW_INSTALL_HINT = (
     "Windows: `scoop install ipsw` or download Windows zip from GitHub Releases; "
     "Linux: download tarball from GitHub Releases or `go install github.com/blacktop/ipsw/cmd/ipsw@latest`"
 )
+
+
+class Sink:
+    """Abstract output destination. Host `--out` and tablet `--out-blockdev` share this."""
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        raise NotImplementedError
+
+    def write(self, data: bytes) -> int:
+        raise NotImplementedError
+
+    def read(self, size: int) -> bytes:
+        raise NotImplementedError
+
+    def flush(self) -> None:
+        raise NotImplementedError
+
+    def fileno(self) -> int:
+        raise NotImplementedError
+
+    def prepare(self, total_bytes: int) -> None:
+        raise NotImplementedError
+
+    def finalize(self) -> None:
+        raise NotImplementedError
+
+    def abort(self) -> None:
+        raise NotImplementedError
+
+
+class FileSink(Sink):
+    """Regular-file sink. Default `--out` path: write `.partial` then atomic replace.
+
+    Byte-for-byte equivalent to the historical `open(partial, 'wb')` + `os.replace` path.
+    """
+
+    def __init__(self, path: Path, *, resume: bool = False):
+        self.final_path = Path(path)
+        self.partial_path = self.final_path.with_suffix(self.final_path.suffix + ".partial")
+        self.resume = resume
+        self._fh = None
+        self._pos = 0
+        self._closed = False
+
+    def prepare(self, total_bytes: int) -> None:
+        self.final_path.parent.mkdir(parents=True, exist_ok=True)
+        reuse = self.resume and (self.partial_path.exists() or self.final_path.exists())
+        if reuse:
+            target = self.partial_path if self.partial_path.exists() else self.final_path
+            if target == self.final_path:
+                self.partial_path = self.final_path
+            self._fh = target.open("r+b")
+            current = target.stat().st_size
+            if current < total_bytes:
+                self._fh.truncate(total_bytes)
+        else:
+            self._fh = self.partial_path.open("wb")
+            self._fh.truncate(total_bytes)
+        self._pos = 0
+        self._closed = False
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        self._pos = self._fh.seek(offset, whence)
+        return self._pos
+
+    def write(self, data: bytes) -> int:
+        n = self._fh.write(data)
+        self._pos += n
+        return n
+
+    def read(self, size: int) -> bytes:
+        buf = self._fh.read(size)
+        self._pos += len(buf)
+        return buf
+
+    def flush(self) -> None:
+        self._fh.flush()
+        os.fsync(self._fh.fileno())
+
+    def fileno(self) -> int:
+        return self._fh.fileno()
+
+    def finalize(self) -> None:
+        if self._fh is not None:
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+            self._fh.close()
+            self._fh = None
+        self._closed = True
+        if self.partial_path != self.final_path:
+            os.replace(self.partial_path, self.final_path)
+
+    def abort(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.flush()
+            except OSError:
+                pass
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+        self._closed = True
+
+
+class BlockDevSink(Sink):
+    """Write SHNGROOT bytes at final logical offsets into a block device.
+
+    Logical offset 0 maps to `window_offset` on the device. Writes past
+    `window_size` (when set) are refused. Unaligned payloads are handled with
+    512-byte read-modify-write so UFS/eMMC devices accept them.
+    """
+
+    def __init__(self, path: Path | str, *, window_offset: int = 0, window_size: int | None = None):
+        self.path = Path(path)
+        self.window_offset = int(window_offset)
+        self.window_size = window_size
+        self._fd = -1
+        self._pos = 0
+        if self.window_offset < 0:
+            raise BuildError("BlockDevSink window_offset must be >= 0")
+
+    def prepare(self, total_bytes: int) -> None:
+        if self.window_size is None:
+            self.window_size = total_bytes
+        elif total_bytes > self.window_size:
+            raise BuildError(
+                f"SHNGROOT image ({total_bytes} B) exceeds block-device window ({self.window_size} B)"
+            )
+        flags = os.O_RDWR
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        self._fd = os.open(str(self.path), flags)
+        mode = os.fstat(self._fd).st_mode
+        if not stat_mod.S_ISBLK(mode):
+            os.close(self._fd)
+            self._fd = -1
+            raise BuildError(f"--out-blockdev {self.path} is not a block device")
+        if self.window_size is None or self.window_size == total_bytes:
+            dev_size = _blockdev_size(self._fd)
+            if dev_size is not None:
+                if self.window_offset + total_bytes > dev_size:
+                    os.close(self._fd)
+                    self._fd = -1
+                    raise BuildError(
+                        f"SHNGROOT image ({total_bytes} B) + window_offset {self.window_offset} "
+                        f"exceeds device size {dev_size} B"
+                    )
+                if self.window_size is None:
+                    self.window_size = dev_size - self.window_offset
+        self._pos = 0
+        _write_zeros_at(self, 0, MIB)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            if self.window_size is None:
+                raise BuildError("BlockDevSink SEEK_END requires a window size")
+            target = self.window_size + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        if target < 0:
+            raise ValueError("negative seek")
+        self._pos = target
+        return self._pos
+
+    def _check_range(self, pos: int, length: int) -> None:
+        if pos < 0:
+            raise BuildError("BlockDevSink write/read before start of window")
+        if self.window_size is not None and pos + length > self.window_size:
+            raise BuildError(
+                f"BlockDevSink I/O at logical {pos}+{length} exceeds window {self.window_size}"
+            )
+
+    def write(self, data: bytes) -> int:
+        if not data:
+            return 0
+        view = memoryview(data)
+        self._check_range(self._pos, len(view))
+        remaining = view
+        while remaining:
+            pos = self._pos
+            physical = self.window_offset + pos
+            if pos % BLOCKDEV_SECTOR == 0 and len(remaining) >= BLOCKDEV_SECTOR:
+                n = (len(remaining) // BLOCKDEV_SECTOR) * BLOCKDEV_SECTOR
+                written = os.pwrite(self._fd, remaining[:n], physical)
+                if written != n:
+                    raise BuildError(f"Short pwrite on {self.path}: {written}/{n} at {physical}")
+                self._pos += n
+                remaining = remaining[n:]
+                continue
+            sector_base = pos - (pos % BLOCKDEV_SECTOR)
+            phys_sector = self.window_offset + sector_base
+            sector = os.pread(self._fd, BLOCKDEV_SECTOR, phys_sector)
+            if len(sector) < BLOCKDEV_SECTOR:
+                sector = sector + bytes(BLOCKDEV_SECTOR - len(sector))
+            buf = bytearray(sector)
+            inner = pos % BLOCKDEV_SECTOR
+            take = min(BLOCKDEV_SECTOR - inner, len(remaining))
+            buf[inner:inner + take] = remaining[:take]
+            wrote = os.pwrite(self._fd, bytes(buf), phys_sector)
+            if wrote != BLOCKDEV_SECTOR:
+                raise BuildError(f"Short sector pwrite on {self.path} at {phys_sector}")
+            self._pos += take
+            remaining = remaining[take:]
+        return len(data)
+
+    def read(self, size: int) -> bytes:
+        if size <= 0:
+            return b""
+        self._check_range(self._pos, size)
+        buf = os.pread(self._fd, size, self.window_offset + self._pos)
+        self._pos += len(buf)
+        return buf
+
+    def flush(self) -> None:
+        if self._fd >= 0:
+            os.fsync(self._fd)
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def finalize(self) -> None:
+        self.flush()
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+    def abort(self) -> None:
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+def _blockdev_size(fd: int) -> int | None:
+    """Linux BLKGETSIZE64; returns None when ioctl is unavailable."""
+    try:
+        import array
+        import fcntl
+    except ImportError:
+        return None
+    buf = array.array("Q", [0])
+    try:
+        fcntl.ioctl(fd, 0x80081272, buf)
+    except OSError:
+        return None
+    return int(buf[0]) if buf[0] else None
+
+
+def _write_zeros_at(sink: Sink, offset: int, size: int) -> None:
+    if size <= 0:
+        return
+    sink.seek(offset)
+    zero = bytes(min(CHUNK, size))
+    left = size
+    while left:
+        n = min(len(zero), left)
+        sink.write(zero if n == len(zero) else zero[:n])
+        left -= n
+
+
+def read_block_partname(path: Path | str) -> str:
+    """Read `/sys/class/block/<dev>/partname` for a block device path."""
+    raw = Path(path)
+    name = raw.name
+    try:
+        if raw.exists():
+            name = raw.resolve().name
+    except OSError as err:
+        raise BuildError(f"--out-blockdev is refused: cannot resolve {raw}: {err}") from err
+    part_file = Path("/sys/class/block") / name / "partname"
+    try:
+        return part_file.read_text(encoding="utf-8").strip()
+    except OSError as err:
+        raise BuildError(
+            f"--out-blockdev is refused: cannot read partition name at {part_file}: {err}"
+        ) from err
+
+
+def validate_blockdev_target(path: Path | str, *, allow_blockdev: bool) -> None:
+    """Refuse block-device output unless Linux + --allow-blockdev + partname=unixnu."""
+    path = Path(path)
+    sysname = platform.system()
+    if sysname != "Linux":
+        raise BuildError(
+            f"--out-blockdev is refused: platform is {sysname}, not Linux. "
+            "The host-side builder never writes block devices; use --out FILE. "
+            "Block-device streaming is only for the on-tablet Linux installer."
+        )
+    if not allow_blockdev:
+        raise BuildError(
+            "--out-blockdev is refused: --allow-blockdev was not given. "
+            "Refusing to open a block device without the explicit installer gate."
+        )
+    partname = read_block_partname(path)
+    if partname != UNIXNU_PARTNAME:
+        raise BuildError(
+            f"--out-blockdev is refused: sysfs partname is {partname!r}, expected {UNIXNU_PARTNAME!r}. "
+            f"Target {path} is not the unixnu partition."
+        )
+
+
+def atomic_write_json(path: Path, obj: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    payload = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    try:
+        dirfd = os.open(str(path.parent), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        try:
+            os.fsync(dirfd)
+        except OSError:
+            pass
+    finally:
+        os.close(dirfd)
+
+
+def load_resume_state(path: Path | None) -> dict | None:
+    if path is None or not Path(path).is_file():
+        return None
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        raise BuildError(f"Invalid --resume-state file {path}: {err}") from err
+    if data.get("version") != RESUME_STATE_VERSION:
+        raise BuildError(
+            f"--resume-state {path}: unsupported version {data.get('version')!r} "
+            f"(expected {RESUME_STATE_VERSION})"
+        )
+    return data
+
+
+def save_resume_state(path: Path | None, state: dict) -> None:
+    if path is None:
+        return
+    atomic_write_json(Path(path), state)
+
+
+def _check_test_interrupt(payload_bytes: int, resume_path: Path | None, state: dict | None) -> None:
+    raw = os.environ.get("SHNGROOT_TEST_INTERRUPT_BYTES", "").strip()
+    if not raw:
+        return
+    try:
+        limit = int(raw)
+    except ValueError as err:
+        raise BuildError(f"SHNGROOT_TEST_INTERRUPT_BYTES is not an integer: {raw!r}") from err
+    if payload_bytes < limit:
+        return
+    if resume_path is not None and state is not None:
+        save_resume_state(resume_path, state)
+    if os.environ.get("SHNGROOT_TEST_INTERRUPT_KILL", "").strip() == "1":
+        os.kill(os.getpid(), signal.SIGKILL)
+    raise BuildError(f"test interrupt after {payload_bytes} bytes")
 
 
 class RangeFile(io.RawIOBase):
@@ -532,15 +939,31 @@ def find_build_identity(zf: zipfile.ZipFile) -> dict:
     raise BuildError(f"No Erase BuildIdentity found for {TARGET_PROFILE['device_class']}")
 
 
-def extract_ipsw_member(zf: zipfile.ZipFile, stream, is_remote: bool, member_path: str, cache_dir: Path, jobs: int) -> Path:
+def extract_ipsw_member(
+    zf: zipfile.ZipFile,
+    stream,
+    is_remote: bool,
+    member_path: str,
+    cache_dir: Path,
+    jobs: int,
+    progress: bool = False,
+) -> Path:
     info = zf.getinfo(member_path)
     dst = cache_dir / Path(member_path).name
     if dst.is_file() and dst.stat().st_size == info.file_size:
         log(f"cache hit: {dst.name} ({info.file_size / MIB:.1f} MiB)")
+        emit_progress(
+            progress, "download", f"cache hit {dst.name}", 1.0,
+            bytes_done=info.file_size, bytes_total=info.file_size,
+        )
         return dst
     cache_dir.mkdir(parents=True, exist_ok=True)
     partial = dst.with_suffix(dst.suffix + ".partial")
     log(f"extracting {member_path} ({info.file_size / MIB:.1f} MiB)...")
+    emit_progress(
+        progress, "download", f"extracting {dst.name}", 0.0,
+        bytes_done=0, bytes_total=info.file_size,
+    )
     t0 = t_rep = time.monotonic()
     done = 0
     with zf.open(member_path) as src, partial.open("wb") as out:
@@ -556,22 +979,25 @@ def extract_ipsw_member(zf: zipfile.ZipFile, stream, is_remote: bool, member_pat
                     eta = int((info.file_size - done) / speed) if speed > 0 else 0
                     log(f"  {dst.name}: {100.0 * done / info.file_size:.1f}% "
                         f"({done / MIB:.1f}/{info.file_size / MIB:.1f} MiB, {speed / MIB:.1f} MiB/s, ETA {eta}s)")
+                    emit_progress(
+                        progress, "download",
+                        f"{dst.name} {100.0 * done / info.file_size:.1f}%",
+                        done / info.file_size if info.file_size else 1.0,
+                        bytes_done=done, bytes_total=info.file_size,
+                    )
                     t_rep = now
     if partial.stat().st_size != info.file_size:
         partial.unlink(missing_ok=True)
         raise BuildError(f"Incomplete extraction of {member_path}")
     os.replace(partial, dst)
+    emit_progress(
+        progress, "download", f"extracted {dst.name}", 1.0,
+        bytes_done=info.file_size, bytes_total=info.file_size,
+    )
     return dst
 
 
-def build_shngroot_from_streams(window_specs: list[dict], stream_fn, out_img: Path, check_pins: bool = True) -> dict:
-    """Core deterministic SHNGROOT v2 writer: streams raw disk images, builds 4 KiB
-    SHA-256 `.vroot` hash tables simultaneously, verifies all pins, and writes the
-    4096-byte SHNGROOT v2 manifest header.
-    """
-    out_img.parent.mkdir(parents=True, exist_ok=True)
-    partial = out_img.with_suffix(out_img.suffix + ".partial")
-
+def _layout_shngroot(window_specs: list[dict], check_pins: bool) -> tuple[list, list, int]:
     cursor = MIB
     win_layout = []
     for w in window_specs:
@@ -591,56 +1017,277 @@ def build_shngroot_from_streams(window_specs: list[dict], stream_fn, out_img: Pa
         t_size = blocks * 32
         vroot_layout.append((w, f"{w['name']}.vroot", cursor, t_size))
         cursor += align_up(t_size, MIB)
+    return win_layout, vroot_layout, cursor
 
-    total_bytes = cursor
-    log(f"writing SHNGROOT v2 container ({total_bytes / (1 << 30):.3f} GiB) -> {out_img}")
 
+def _accumulate_vroot(chunk: bytes, pending: bytearray, table_buf: bytearray, table_pos: int) -> int:
+    mv_off = 0
+    if pending:
+        need = BLOCK_4K - len(pending)
+        take = min(need, len(chunk))
+        pending.extend(chunk[:take])
+        mv_off = take
+        if len(pending) == BLOCK_4K:
+            table_buf[table_pos:table_pos + 32] = hashlib.sha256(pending).digest()
+            table_pos += 32
+            pending.clear()
+    mv = memoryview(chunk)[mv_off:]
+    full_end = (len(mv) // BLOCK_4K) * BLOCK_4K
+    for off in range(0, full_end, BLOCK_4K):
+        table_buf[table_pos:table_pos + 32] = hashlib.sha256(mv[off:off + BLOCK_4K]).digest()
+        table_pos += 32
+    if full_end < len(mv):
+        pending.extend(mv[full_end:])
+    return table_pos
+
+
+def _spot_check_window(sink: Sink, name: str, offset: int, size: int, table_bytes: bytes) -> None:
+    nblocks = size // BLOCK_4K
+    if len(table_bytes) != nblocks * 32:
+        raise BuildError(
+            f"Window {name}: vroot table size {len(table_bytes)} != {nblocks * 32} for spot-check"
+        )
+    indices = {0, nblocks - 1} if nblocks else set()
+    if nblocks > 1:
+        step = max(1, nblocks // SPOT_CHECK_BLOCKS)
+        indices.update(range(0, nblocks, step))
+    for i in sorted(indices):
+        sink.seek(offset + i * BLOCK_4K)
+        block = sink.read(BLOCK_4K)
+        if len(block) != BLOCK_4K:
+            raise BuildError(f"Window {name}: short read during 4KiB spot-check at block {i}")
+        actual = hashlib.sha256(block).digest()
+        expected = table_bytes[i * 32:(i + 1) * 32]
+        if actual != expected:
+            raise BuildError(
+                f"Window {name}: 4KiB vroot spot-check failed at block {i} "
+                f"(offset 0x{offset + i * BLOCK_4K:x})"
+            )
+
+
+def _rebuild_partial_window(sink: Sink, offset: int, size: int, aligned_done: int):
+    """Re-read already-written complete 4KiB blocks to restore SHA-256 + vroot table state."""
+    whole_hash = hashlib.sha256()
+    table_buf = bytearray((size // BLOCK_4K) * 32)
+    table_pos = 0
+    pending = bytearray()
+    sink.seek(offset)
+    left = aligned_done
+    while left:
+        chunk = sink.read(min(CHUNK, left))
+        if not chunk:
+            raise BuildError(f"Short read while rebuilding window at 0x{offset:x} ({left} B remaining)")
+        whole_hash.update(chunk)
+        table_pos = _accumulate_vroot(chunk, pending, table_buf, table_pos)
+        left -= len(chunk)
+    if pending:
+        raise BuildError("Internal error: aligned rebuild left a pending 4KiB fragment")
+    return whole_hash, table_buf, table_pos
+
+
+def _window_progress_base(win_layout: list, vroot_layout: list, name: str) -> tuple[int, int]:
+    """Return (bytes before this window's payload, total payload+vroot+header bytes)."""
+    total = BLOCK_4K  # header
+    before = 0
+    seen = False
+    for w, _, size in win_layout:
+        if w["name"] == name:
+            seen = True
+            before = total
+        total += size
+    for w, _, _, t_size in vroot_layout:
+        total += t_size
+    if not seen:
+        before = total - BLOCK_4K
+    return before, total
+
+
+def build_shngroot_from_streams(
+    window_specs: list[dict],
+    stream_fn,
+    out_img: Path | None = None,
+    check_pins: bool = True,
+    *,
+    sink: Sink | None = None,
+    resume_state_path: Path | None = None,
+    progress: bool = False,
+) -> dict:
+    """Core deterministic SHNGROOT v2 writer: streams raw disk images, builds 4 KiB
+    SHA-256 `.vroot` hash tables simultaneously, verifies all pins, and writes the
+    4096-byte SHNGROOT v2 manifest header.
+
+    Default `--out` path constructs a FileSink (`.partial` + atomic replace), so
+    host output is byte-identical to the pre-Sink implementation.
+    """
+    win_layout, vroot_layout, total_bytes = _layout_shngroot(window_specs, check_pins)
+    vroot_by_name = {w["name"]: (vname, voff, t_size) for w, vname, voff, t_size in vroot_layout}
+
+    dest_label = str(out_img) if out_img is not None else (getattr(sink, "path", None) or getattr(sink, "final_path", "sink"))
+    log(f"writing SHNGROOT v2 container ({total_bytes / (1 << 30):.3f} GiB) -> {dest_label}")
+    emit_progress(progress, "write", "writing SHNGROOT v2 container", 0.0, 0, total_bytes)
+
+    owned_sink = sink is None
+    if owned_sink:
+        if out_img is None:
+            raise BuildError("build_shngroot_from_streams requires out_img or sink")
+        sink = FileSink(out_img, resume=resume_state_path is not None)
+
+    resume = load_resume_state(resume_state_path)
+    if resume is not None:
+        if int(resume.get("total_bytes", -1)) != total_bytes:
+            raise BuildError(
+                f"--resume-state total_bytes {resume.get('total_bytes')!r} != layout {total_bytes}"
+            )
+        resume_names = [row["name"] for row in resume.get("windows", [])]
+        layout_names = [w["name"] for w, _, _ in win_layout]
+        if resume_names and resume_names != layout_names:
+            raise BuildError(
+                f"--resume-state window list {resume_names} != layout {layout_names}"
+            )
+
+    completed = list(resume.get("completed_windows", [])) if resume else []
+    next_offset = int(resume["next_offset"]) if resume and "next_offset" in resume else None
+    resume_meta = {row["name"]: row for row in (resume.get("windows", []) if resume else [])}
+
+    def make_state(next_off: int) -> dict:
+        windows_meta = []
+        for w, off, size in win_layout:
+            vname, voff, t_size = vroot_by_name[w["name"]]
+            prev = resume_meta.get(w["name"], {})
+            windows_meta.append({
+                "name": w["name"],
+                "offset": off,
+                "size": size,
+                "image_sha256": prev.get("image_sha256"),
+                "table_sha256": prev.get("table_sha256"),
+                "vroot_offset": voff,
+                "vroot_size": t_size,
+            })
+        return {
+            "version": RESUME_STATE_VERSION,
+            "total_bytes": total_bytes,
+            "next_offset": next_off,
+            "completed_windows": list(completed),
+            "windows": windows_meta,
+        }
+
+    payload_written = 0
     win_entries = []
-    vroot_tables: list[tuple[dict, str, int, bytes]] = []
+    vroot_tables: list[tuple[dict, str, bytes, bytes]] = []
 
-    with partial.open("wb") as target:
-        target.truncate(total_bytes)
-
+    sink.prepare(total_bytes)
+    try:
         for w, offset, size in win_layout:
             name = w["name"]
-            log(f"streaming window {name} ({size / (1 << 30):.3f} GiB @ 0x{offset:x}) + computing 4 KiB SHA-256 table...")
-            target.seek(offset)
-            whole_hash = hashlib.sha256()
-            table_buf = bytearray((size // BLOCK_4K) * 32)
-            table_pos = 0
-            pending = bytearray()
-            done = 0
-            t0 = t_rep = time.monotonic()
+            _, voff, t_size = vroot_by_name[name]
+            prog_before, prog_total = _window_progress_base(win_layout, vroot_layout, name)
 
-            for chunk in stream_fn(w):
-                target.write(chunk)
+            if name in completed:
+                meta = resume_meta.get(name, {})
+                log(f"resume: skipping completed window {name}")
+                sink.seek(voff)
+                table_bytes = sink.read(t_size)
+                if len(table_bytes) != t_size:
+                    raise BuildError(f"Window {name}: short vroot read on resume")
+                table_hex = hashlib.sha256(table_bytes).hexdigest()
+                stored_table = meta.get("table_sha256")
+                if stored_table and table_hex != stored_table:
+                    raise BuildError(
+                        f"Window {name}: on-disk vroot SHA-256 {table_hex} != resume state {stored_table}"
+                    )
+                _spot_check_window(sink, name, offset, size, table_bytes)
+                img_hex = meta.get("image_sha256")
+                if not img_hex:
+                    raise BuildError(f"Window {name}: completed in resume state but missing image_sha256")
+                img_digest = bytes.fromhex(img_hex)
+                table_digest = bytes.fromhex(stored_table) if stored_table else hashlib.sha256(table_bytes).digest()
+                if check_pins and img_hex != w["image_sha256"]:
+                    raise BuildError(f"Window {name} image SHA-256 MISMATCH vs pin on resume")
+                if check_pins and table_hex != w["table_sha256"]:
+                    raise BuildError(f"Window {name}.vroot SHA-256 MISMATCH vs pin on resume")
+                log(f"  resume OK {name}: spot-check passed image_sha256={img_hex[:16]}...")
+                win_entries.append((name, offset, size, img_digest))
+                vroot_tables.append((w, f"{name}.vroot", table_digest, table_bytes))
+                payload_written += size
+                resume_meta[name] = {
+                    "name": name, "offset": offset, "size": size,
+                    "image_sha256": img_hex, "table_sha256": table_hex,
+                    "vroot_offset": voff, "vroot_size": t_size,
+                }
+                emit_progress(
+                    progress, "write", f"skipped completed window {name}",
+                    (prog_before + size) / prog_total if prog_total else 1.0,
+                    bytes_done=prog_before + size, bytes_total=prog_total,
+                )
+                continue
+
+            start_at = 0
+            if next_offset is not None and next_offset > offset:
+                start_at = min(next_offset, offset + size) - offset
+                start_at = (start_at // BLOCK_4K) * BLOCK_4K
+
+            log(f"streaming window {name} ({size / (1 << 30):.3f} GiB @ 0x{offset:x}) + computing 4 KiB SHA-256 table...")
+            emit_progress(
+                progress, "write", f"streaming window {name}",
+                prog_before / prog_total if prog_total else 0.0,
+                bytes_done=prog_before, bytes_total=prog_total,
+            )
+
+            if start_at > 0:
+                log(f"  resume {name}: re-reading {start_at:,} B and spot-checking 4KiB hashes before continue")
+                whole_hash, table_buf, table_pos = _rebuild_partial_window(sink, offset, size, start_at)
+                _spot_check_window(sink, name, offset, start_at, bytes(table_buf[:table_pos]))
+                pending = bytearray()
+                done = start_at
+            else:
+                whole_hash = hashlib.sha256()
+                table_buf = bytearray((size // BLOCK_4K) * 32)
+                table_pos = 0
+                pending = bytearray()
+                done = 0
+
+            sink.seek(offset + done)
+            t0 = t_rep = time.monotonic()
+            skip = start_at
+            if start_at >= size:
+                stream_iter = ()
+            else:
+                stream_iter = stream_fn(w)
+            for chunk in stream_iter:
+                if skip:
+                    if len(chunk) <= skip:
+                        skip -= len(chunk)
+                        continue
+                    chunk = chunk[skip:]
+                    skip = 0
+                if not chunk:
+                    continue
+                sink.write(chunk)
                 whole_hash.update(chunk)
                 done += len(chunk)
+                table_pos = _accumulate_vroot(chunk, pending, table_buf, table_pos)
+                payload_written += len(chunk)
 
-                if pending:
-                    need = BLOCK_4K - len(pending)
-                    take = min(need, len(chunk))
-                    pending.extend(chunk[:take])
-                    mv = memoryview(chunk)[take:]
-                    if len(pending) == BLOCK_4K:
-                        table_buf[table_pos:table_pos + 32] = hashlib.sha256(pending).digest()
-                        table_pos += 32
-                        pending.clear()
+                if resume_state_path is not None:
+                    sink.flush()
+                    aligned = (done // BLOCK_4K) * BLOCK_4K
+                    st = make_state(offset + aligned)
+                    save_resume_state(resume_state_path, st)
+                    _check_test_interrupt(payload_written, resume_state_path, st)
                 else:
-                    mv = memoryview(chunk)
-
-                full_end = (len(mv) // BLOCK_4K) * BLOCK_4K
-                for off in range(0, full_end, BLOCK_4K):
-                    table_buf[table_pos:table_pos + 32] = hashlib.sha256(mv[off:off + BLOCK_4K]).digest()
-                    table_pos += 32
-                if full_end < len(mv):
-                    pending.extend(mv[full_end:])
+                    _check_test_interrupt(payload_written, None, None)
 
                 now = time.monotonic()
                 if now - t_rep >= 15 or done == size:
                     elapsed = max(now - t0, 0.001)
                     log(f"  {name}: {100.0 * done / size:.1f}% ({done / MIB:.1f}/{size / MIB:.1f} MiB, "
                         f"{done / elapsed / MIB:.1f} MiB/s)")
+                    emit_progress(
+                        progress, "write",
+                        f"{name} {100.0 * done / size:.1f}%",
+                        (prog_before + done) / prog_total if prog_total else 1.0,
+                        bytes_done=prog_before + done, bytes_total=prog_total,
+                    )
                     t_rep = now
 
             if done != size or pending or table_pos != len(table_buf):
@@ -665,19 +1312,32 @@ def build_shngroot_from_streams(window_specs: list[dict], stream_fn, out_img: Pa
                     f"  actual:   {table_hex}"
                 )
 
+            sink.seek(voff)
+            sink.write(table_bytes)
+            if resume_state_path is not None:
+                sink.flush()
+
             log(f"  OK {name}: image_sha256={img_hex[:16]}... vroot_sha256={table_hex[:16]}...")
             win_entries.append((name, offset, size, img_digest))
             vroot_tables.append((w, f"{name}.vroot", table_digest, table_bytes))
+            completed.append(name)
+            resume_meta[name] = {
+                "name": name, "offset": offset, "size": size,
+                "image_sha256": img_hex, "table_sha256": table_hex,
+                "vroot_offset": voff, "vroot_size": t_size,
+            }
+            next_window_off = offset + align_up(size, MIB)
+            if resume_state_path is not None:
+                save_resume_state(resume_state_path, make_state(next_window_off))
 
         obj_entries = []
         for (w, vname, offset, expected_t_size), (_, _, t_digest, t_bytes) in zip(vroot_layout, vroot_tables):
             assert len(t_bytes) == expected_t_size
-            target.seek(offset)
-            target.write(t_bytes)
+            sink.seek(offset)
+            sink.write(t_bytes)
             obj_entries.append((vname, offset, len(t_bytes), t_digest))
             log(f"wrote object {vname} ({len(t_bytes):,} B @ 0x{offset:x})")
 
-        # Build 4096-byte SHNGROOT v2 manifest block
         header = bytearray(BLOCK_4K)
         header[0:8] = b"SHNGROOT"
         rows = [(e, 512, 1) for e in win_entries] + [(e, 4096, 3) for e in obj_entries]
@@ -685,10 +1345,19 @@ def build_shngroot_from_streams(window_specs: list[dict], stream_fn, out_img: Pa
         for idx, ((name, off, sz, dig), blk_sz, flags) in enumerate(rows):
             struct.pack_into("<32sQQII32s40s", header, 24 + 128 * idx, name.encode("ascii"), off, sz, blk_sz, flags, dig, bytes(40))
         header[4064:4096] = hashlib.sha256(bytes(header[:4064])).digest()
-        target.seek(0)
-        target.write(header)
+        sink.seek(0)
+        sink.write(header)
+        emit_progress(progress, "write", "SHNGROOT v2 write complete", 1.0, total_bytes, total_bytes)
+        sink.finalize()
+    except BaseException:
+        sink.abort()
+        raise
 
-    os.replace(partial, out_img)
+    if resume_state_path is not None:
+        done_state = make_state(total_bytes)
+        done_state["complete"] = True
+        save_resume_state(resume_state_path, done_state)
+
     manifest_sha = hashlib.sha256(bytes(header)).hexdigest()
     report = {
         "format": "SHNGROOT",
@@ -789,38 +1458,70 @@ def verify_shngroot(img_path: Path, check_pins: bool = True) -> dict:
     return {"version": ver, "count": count, "image_bytes": total_bytes, "entries": entries}
 
 
-def run_self_test() -> int:
+def _synthetic_self_test_specs() -> tuple[list[dict], bytes]:
+    os_bytes = bytes([(i * 131) & 0xFF for i in range(4 * BLOCK_4K)])
+    sys_bytes = bytes([(i * 57 + 7) & 0xFF for i in range(2 * BLOCK_4K)])
+    specs = [
+        {"name": "OS", "actual_bytes": len(os_bytes), "data": os_bytes},
+        {"name": "SystemOS", "actual_bytes": len(sys_bytes), "data": sys_bytes},
+    ]
+    return specs, os_bytes
+
+
+def run_self_test(
+    out_img: Path | None = None,
+    resume_state: Path | None = None,
+    progress: bool = False,
+) -> int:
     log("running synthetic SHNGROOT v2 + 4 KiB .vroot self-test...")
-    with tempfile.TemporaryDirectory() as td:
-        out_img = Path(td) / "synthetic-shngroot.img"
-        os_bytes = bytes([(i * 131) & 0xFF for i in range(4 * BLOCK_4K)])
-        sys_bytes = bytes([(i * 57 + 7) & 0xFF for i in range(2 * BLOCK_4K)])
-        specs = [
-            {"name": "OS", "actual_bytes": len(os_bytes), "data": os_bytes},
-            {"name": "SystemOS", "actual_bytes": len(sys_bytes), "data": sys_bytes},
-        ]
-        rep = build_shngroot_from_streams(specs, lambda w: [w["data"][:5000], w["data"][5000:]], out_img, check_pins=False)
-        ver = verify_shngroot(out_img, check_pins=False)
+    specs, os_bytes = _synthetic_self_test_specs()
+
+    def _build_and_check(dest: Path) -> dict:
+        rep = build_shngroot_from_streams(
+            specs,
+            lambda w: [w["data"][:5000], w["data"][5000:]],
+            dest,
+            check_pins=False,
+            resume_state_path=resume_state,
+            progress=progress,
+        )
+        ver = verify_shngroot(dest, check_pins=False)
         assert ver["version"] == 2 and ver["count"] == 4
-        # Manually verify first 4 KiB hash in OS.vroot
-        with out_img.open("rb") as f:
+        with dest.open("rb") as f:
             f.seek(ver["entries"]["OS.vroot"]["offset"])
             vroot_raw = f.read(ver["entries"]["OS.vroot"]["size"])
         assert len(vroot_raw) == 4 * 32
         assert vroot_raw[:32] == hashlib.sha256(os_bytes[:BLOCK_4K]).digest()
         assert vroot_raw[96:128] == hashlib.sha256(os_bytes[3 * BLOCK_4K:]).digest()
         log(f"SELF-TEST PASSED ({rep['image_bytes']:,} B, manifest_sha256={rep['manifest_sha256'][:16]}...)")
+        return rep
+
+    if out_img is None:
+        with tempfile.TemporaryDirectory() as td:
+            _build_and_check(Path(td) / "synthetic-shngroot.img")
+    else:
+        Path(out_img).parent.mkdir(parents=True, exist_ok=True)
+        _build_and_check(Path(out_img))
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    global _PROGRESS_NDJSON
     ap = argparse.ArgumentParser(
         description="Build & verify the 16.395 GiB SHNGROOT v2 macOS 27.3 (26C5035r) root image for OPD2515"
     )
     ap.add_argument("--ipsw", default=DEFAULT_IPSW_URL,
                     help="Local path or HTTPS URL to UniversalMac_27.3_26C5035r_Restore.ipsw (default: Apple CDN)")
-    ap.add_argument("--out", type=Path, default=Path("shngroot-opd2515-26C5035r.img"),
-                    help="Output SHNGROOT v2 image path (default: ./shngroot-opd2515-26C5035r.img)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="Output SHNGROOT v2 image path (default: ./shngroot-opd2515-26C5035r.img). Mutually exclusive with --out-blockdev.")
+    ap.add_argument("--out-blockdev", type=Path, default=None,
+                    help="Tablet-only: stream SHNGROOT at final offsets onto this block device (requires Linux + --allow-blockdev + sysfs partname=unixnu)")
+    ap.add_argument("--allow-blockdev", action="store_true",
+                    help="Required gate together with --out-blockdev; host-side builds must omit this")
+    ap.add_argument("--progress-ndjson", action="store_true",
+                    help="Emit one JSON progress object per line on stdout (type/stage/message/fraction), matching ota_local_build.emit_progress")
+    ap.add_argument("--resume-state", type=Path, default=None,
+                    help="JSON resume file (window granularity: next_offset + completed_windows). Atomic replace; 4KiB vroot spot-check before continue")
     ap.add_argument("--cache-dir", type=Path, default=Path(".shngroot-cache/26C5035r"),
                     help="Cache directory for extracted DMG members")
     ap.add_argument("--jobs", type=int, default=16, help="Parallel HTTP range workers for remote IPSW (1..32, default: 16)")
@@ -833,11 +1534,28 @@ def main() -> int:
                     help="Delete each .aea archive immediately after successful decryption to save disk space")
     ap.add_argument("--verify", type=Path, default=None, help="Verify an existing SHNGROOT v2 image against OPD2515 pins")
     ap.add_argument("--self-test", action="store_true", help="Run offline unit test on synthetic data")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     try:
+        _PROGRESS_NDJSON = bool(args.progress_ndjson)
+        if args.out is not None and args.out_blockdev is not None:
+            raise BuildError("--out and --out-blockdev are mutually exclusive")
+        if args.allow_blockdev and args.out_blockdev is None:
+            raise BuildError("--allow-blockdev requires --out-blockdev")
+        if args.out_blockdev is not None:
+            if args.self_test:
+                raise BuildError("--self-test refuses --out-blockdev (will not write synthetic data to a block device)")
+            validate_blockdev_target(args.out_blockdev, allow_blockdev=args.allow_blockdev)
+        if args.out is None and args.out_blockdev is None:
+            args.out = Path("shngroot-opd2515-26C5035r.img")
+
         if args.self_test:
-            return run_self_test()
+            argv_list = argv if argv is not None else sys.argv
+            return run_self_test(
+                out_img=args.out if "--out" in argv_list else None,
+                resume_state=args.resume_state,
+                progress=args.progress_ndjson,
+            )
         if args.verify is not None:
             verify_shngroot(args.verify, check_pins=True)
             return 0
@@ -881,7 +1599,10 @@ def main() -> int:
 
             dmgs: list[dict] = []
             for w, mpath in members:
-                extracted = extract_ipsw_member(zf, stream, is_remote, mpath, args.cache_dir, max(1, min(32, args.jobs)))
+                extracted = extract_ipsw_member(
+                    zf, stream, is_remote, mpath, args.cache_dir, max(1, min(32, args.jobs)),
+                    progress=args.progress_ndjson,
+                )
                 plain = decrypt_aea_if_needed(extracted, backend=aea_backend, delete_aea=args.delete_aea)
                 raw_size = dmg_raw_size(plain)
                 if raw_size != w["image_bytes"]:
@@ -904,20 +1625,33 @@ def main() -> int:
             log("Next step: python3 scripts/prepare_runtime_inputs.py build-data-seed --os-dmg " + str(os_dmg))
             return 0
 
+        out_sink = None
+        if args.out_blockdev is not None:
+            out_sink = BlockDevSink(args.out_blockdev)
         report = build_shngroot_from_streams(
             dmgs,
             lambda w: iter_dmg_raw_blocks(w["dmg_path"], w["actual_bytes"]),
             args.out,
             check_pins=True,
+            sink=out_sink,
+            resume_state_path=args.resume_state,
+            progress=args.progress_ndjson,
         )
-        rep_path = args.out.with_suffix(".json")
+        if args.out is not None:
+            rep_path = args.out.with_suffix(".json")
+        elif args.resume_state is not None:
+            rep_path = Path(args.resume_state).with_name("shngroot-report.json")
+        else:
+            rep_path = Path("shngroot-opd2515-26C5035r.json")
         rep_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        dest = args.out_blockdev if args.out_blockdev is not None else args.out
         log("=" * 72)
-        log(f"SUCCESS: {args.out} ({report['image_bytes']:,} B, {report['image_bytes'] / (1 << 30):.3f} GiB)")
+        log(f"SUCCESS: {dest} ({report['image_bytes']:,} B, {report['image_bytes'] / (1 << 30):.3f} GiB)")
         log(f"Report : {rep_path}")
         log(f"Manifest SHA-256: {report['manifest_sha256']}")
         log("All 3 macOS windows + 3 .vroot hash tables verified 100% against OPD2515 boot.img pins!")
-        log("Next step: follow docs/FIRST_TIME_INSTALL.md Step 4 to write this image to /dev/block/by-name/unixnu.")
+        if args.out_blockdev is None:
+            log("Next step: follow docs/FIRST_TIME_INSTALL.md Step 4 to write this image to /dev/block/by-name/unixnu.")
         return 0
     except BuildError as err:
         print(f"ERROR: {err}", file=sys.stderr)
