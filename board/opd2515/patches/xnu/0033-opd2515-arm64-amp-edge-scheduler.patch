@@ -13,8 +13,29 @@
 #   * DF (DEFAULT), UT, BG, tg_background (id=1), and tg_system FIXPRI (kernel_task, id=0) -> E-cluster (cpu0..5)
 #     so lit-idle daemons and 120 Hz Metal stay power-efficient on Perf while E->P allows weighted_spill for
 #     FIXPRI..DF (full 8-core DF scaling) and strictly enforces no_spill for UT/BG (0% Prime wakeup on BG).
-# - Instant boot-arg rollback: opd2515_amp_mode=0 sets P<->E free_spill and routes all buckets to boot_pset.
-# - Exports lock-free opd2515_cluster_qos_mask() and opd2515_sched_get_amp_status() for Opd2515ThermalPower.
+# - T4.4 background placement policy (opd2515_bg_no_prime=1, default on, independent switch):
+#   * QoS UTILITY / BACKGROUND (TH_BUCKET_SHARE_UT..BG) and every thread in tg_background (id=1)
+#     are never *preferred* onto Prime, and the E->P edge for those buckets is forced to no_spill
+#     (sce_migration_allowed = sce_steal_allowed = 0), so an idle Prime core can neither spill nor
+#     steal background work off the E runqueues. user-interactive / user-initiated / DEFAULT / RT
+#     placement is byte-identical to the opd2515_amp_mode policy above.
+#   * P->E for UT/BG is forced to free_spill (anti-stranding): a thread that was enqueued on Prime
+#     at FG/IN QoS and then demoted (pthread_set_qos_class_self_np, DARWIN_BG, App Nap, jetsam
+#     band change) is unconditionally allowed back down to E instead of staying pinned at 3.80 GHz
+#     until the stock load-gated weighted_spill happens to release it.
+#   * Enforced independently of opd2515_amp_mode so the AMP rollback below cannot silently
+#     re-open Prime to background work.
+#   * No starvation / no deadlock: the policy only ever steers *towards* E, it never refuses a
+#     placement (sched_boot_pset is always valid), UT/BG keep queueing normally on the 6 Perf
+#     cores, P->E stays open in every configuration, and a BG thread promoted by a turnstile
+#     moves into a higher sched bucket which is not restricted - so lock holders can still be
+#     boosted onto Prime and priority inversion cannot wedge the system.
+# - Instant boot-arg rollback: opd2515_amp_mode=0 sets P<->E free_spill and routes all buckets to boot_pset;
+#   opd2515_bg_no_prime=0 additionally drops the T4.4 background gate (full stock spill behaviour).
+#   Runtime rollback of the preference layer: sysctl kern.opd2515_sched_bg_no_prime (patch 0043).
+# - Exports lock-free opd2515_cluster_qos_mask(), opd2515_sched_get_amp_status(),
+#   opd2515_sched_get_bg_policy() and opd2515_sched_set_bg_policy() for Opd2515ThermalPower /
+#   bsd/dev/opd2515_sched_policy.c.
 diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
 --- a/pexpert/pexpert/arm64/BCM2837.h
 +++ b/pexpert/pexpert/arm64/BCM2837.h
@@ -29,38 +50,61 @@ diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -1471,10 +1471,39 @@
+@@ -1471,10 +1471,62 @@
   * preference stored at the clutch_bucket_group.
   */
  
 +static uint32_t opd2515_amp_mode = 1;
++static uint32_t opd2515_bg_no_prime = 1;
 +static pset_id_t opd2515_p_pset_id = PSET_ID_INVALID;
 +static _Atomic bool opd2515_amp_ready = false;
++static _Atomic bool opd2515_bg_ready = false;
 +
  static pset_id_t
  sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
  {
 -	return os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
-+	if (opd2515_amp_mode != 0 && os_atomic_load(&opd2515_amp_ready, acquire)) {
++	/*
++	 * Short-circuited so a kernel booted with both policies off pays nothing beyond
++	 * two predictable loads before falling through to the stock path.
++	 */
++	const bool bg_live = (opd2515_bg_no_prime != 0) && os_atomic_load(&opd2515_bg_ready, acquire);
++	const bool amp_live = (opd2515_amp_mode != 0) && os_atomic_load(&opd2515_amp_ready, acquire);
++	if (bg_live || amp_live) {
 +		const sched_bucket_t bucket = clutch_bucket_group->scbg_bucket;
 +		struct thread_group *tg = (clutch_bucket_group->scbg_clutch != NULL)
 +		    ? clutch_bucket_group->scbg_clutch->sc_tg : NULL;
 +		const uint64_t tg_id = (tg != NULL) ? thread_group_get_id(tg) : 0;
 +		/*
-+		 * Keep DF/UT/BG buckets, tg_background (id=1), and tg_system FIXPRI
-+		 * (kernel_task workers, id=0) on E-cluster so lit-idle daemons, 120 Hz
-+		 * Metal DF frames, and BG tasks do not wake Prime cores. Route FG (UI),
-+		 * IN (User-Initiated), and user FIXPRI to Prime (3.80 GHz).
++		 * T4.4 Policy A (opd2515_bg_no_prime, default on): QoS UTILITY / BACKGROUND
++		 * (TH_BUCKET_SHARE_UT..BG) and anything in tg_background (id=1, whatever its
++		 * bucket - FIXPRI included) must never be preferred onto Prime. Evaluated
++		 * before, and independently of, opd2515_amp_mode so that the AMP rollback
++		 * (opd2515_amp_mode=0) cannot silently re-open cpu6..7 @ 3.80 GHz to
++		 * background work. sched_boot_pset (E, cpu0..5) is always a valid pset, so
++		 * this can only steer a thread towards E - it can never refuse a placement
++		 * or leave a runnable thread without a run queue.
 +		 */
-+		if (bucket >= TH_BUCKET_SHARE_DF || tg_id == 1 ||
-+		    (bucket == TH_BUCKET_FIXPRI && tg_id == 0)) {
++		if (bg_live && (bucket >= TH_BUCKET_SHARE_UT || tg_id == 1)) {
 +			return sched_boot_pset->pset_id;
 +		}
-+		if (opd2515_p_pset_id != PSET_ID_INVALID &&
-+		    os_atomic_load(&pset_array[opd2515_p_pset_id], acquire) != PROCESSOR_SET_NULL) {
-+			return opd2515_p_pset_id;
++		/*
++		 * Policy B (opd2515_amp_mode): keep DF/UT/BG buckets, tg_background (id=1),
++		 * and tg_system FIXPRI (kernel_task workers, id=0) on E-cluster so lit-idle
++		 * daemons, 120 Hz Metal DF frames, and BG tasks do not wake Prime cores.
++		 * Route FG (UI), IN (User-Initiated), and user FIXPRI to Prime (3.80 GHz).
++		 */
++		if (amp_live) {
++			if (bucket >= TH_BUCKET_SHARE_DF || tg_id == 1 ||
++			    (bucket == TH_BUCKET_FIXPRI && tg_id == 0)) {
++				return sched_boot_pset->pset_id;
++			}
++			if (opd2515_p_pset_id != PSET_ID_INVALID &&
++			    os_atomic_load(&pset_array[opd2515_p_pset_id], acquire) != PROCESSOR_SET_NULL) {
++				return opd2515_p_pset_id;
++			}
++			return sched_boot_pset->pset_id;
 +		}
-+		return sched_boot_pset->pset_id;
 +	}
 +	pset_id_t pset_id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
 +	if (__improbable(os_atomic_load(&pset_array[pset_id], acquire) == PROCESSOR_SET_NULL)) {
@@ -70,17 +114,23 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  }
  
  static pset_id_t
-@@ -4368,6 +4396,9 @@ sched_edge_init(void)
+@@ -4368,6 +4420,15 @@ sched_edge_init(void)
  	if (!PE_parse_boot_argn("sched_clutch_bucket_group_interactive_pri", &sched_clutch_bucket_group_interactive_pri, sizeof(sched_clutch_bucket_group_interactive_pri))) {
  		sched_clutch_bucket_group_interactive_pri = SCHED_CLUTCH_BUCKET_GROUP_INTERACTIVE_PRI_DEFAULT;
  	}
 +	if (!PE_parse_boot_argn("opd2515_amp_mode", &opd2515_amp_mode, sizeof(opd2515_amp_mode))) {
 +		opd2515_amp_mode = 1;
 +	}
++	if (!PE_parse_boot_argn("opd2515_bg_no_prime", &opd2515_bg_no_prime, sizeof(opd2515_bg_no_prime))) {
++		opd2515_bg_no_prime = 1;
++	}
++	if (opd2515_bg_no_prime > 1) {
++		opd2515_bg_no_prime = 1;
++	}
  	sched_timeshare_init();
  	sched_clutch_tunables_init();
  	assert3s(sched_num_psets, >, 0);
-@@ -6481,6 +6512,9 @@ sched_edge_cpu_init_completed(void)
+@@ -6481,6 +6542,9 @@ sched_edge_cpu_init_completed(void)
  	/* Now that all cores have registered, compute bitmaps for different core types */
  	for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {
  		processor_set_t pset = pset_for_id(pset_id);
@@ -90,7 +140,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  		if (sched_edge_stir_the_pot_core_type_is_desired(pset)) {
  			os_atomic_or(&sched_edge_p_core_map, pset->cpu_bitmask, relaxed);
  		} else {
-@@ -6498,6 +6532,11 @@ sched_edge_cpu_init_completed(void)
+@@ -6498,6 +6562,11 @@ sched_edge_cpu_init_completed(void)
  	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
  	/* E -> P */
  	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
@@ -102,7 +152,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  #if HAS_MCORE
  	/* M -> M */
  	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
-@@ -6562,6 +6601,11 @@ sched_edge_cpu_init_completed(void)
+@@ -6562,6 +6631,31 @@ sched_edge_cpu_init_completed(void)
  			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
  				/* Set tunables for an edge based on the pset types at either ends of it */
  				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
@@ -111,25 +161,50 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 +				    bucket <= TH_BUCKET_SHARE_DF) {
 +					edge_config = weighted_spill;
 +				}
++				/*
++				 * T4.4 Policy A hard gate, applied last so it also survives the
++				 * opd2515_amp_mode=0 rollback:
++				 *   E -> P for UT/BG = no_spill: sce_migration_allowed and
++				 *     sce_steal_allowed are both 0, so an idle Prime core can neither
++				 *     spill nor steal QoS utility/background work off the E runqueues.
++				 *   P -> E for UT/BG = free_spill: anti-stranding. A thread enqueued on
++				 *     Prime at FG/IN QoS and then demoted to UT/BG is unconditionally
++				 *     allowed back down to E instead of holding a 3.80 GHz core until
++				 *     the stock load-gated weighted_spill releases it.
++				 * Intra-cluster (E->E / P->P) edges are untouched, and nothing here can
++				 * drop work: restricted threads simply stay queued on the 6 Perf cores.
++				 */
++				if (opd2515_bg_no_prime != 0 && bucket >= TH_BUCKET_SHARE_UT) {
++					if (src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P) {
++						edge_config = no_spill;
++					} else if (src_pset->pset_type == PSET_AMP_P && dst_pset->pset_type == PSET_AMP_E) {
++						edge_config = free_spill;
++					}
++				}
  #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
  				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
  					if (bucket == TH_BUCKET_SHARE_BG) {
-@@ -6598,7 +6642,14 @@ sched_edge_cpu_init_completed(void)
+@@ -6598,7 +6692,19 @@ sched_edge_cpu_init_completed(void)
  #if DEVELOPMENT || DEBUG
  	assert(sched_edge_config_verify());
  #endif /* DEVELOPMENT || DEBUG */
 +	if (opd2515_amp_mode != 0 && opd2515_p_pset_id != PSET_ID_INVALID) {
 +		os_atomic_store(&opd2515_amp_ready, true, release);
 +	}
++	if (opd2515_bg_no_prime != 0 && opd2515_p_pset_id != PSET_ID_INVALID) {
++		os_atomic_store(&opd2515_bg_ready, true, release);
++	}
  	splx(s);
-+	printf("[sched_edge] OPD2515 AMP init: mode=%u ready=%u E=pset%u P=pset%u\n",
++	printf("[sched_edge] OPD2515 AMP init: mode=%u ready=%u bg_no_prime=%u bg_ready=%u E=pset%u P=pset%u\n",
 +	    opd2515_amp_mode,
 +	    os_atomic_load(&opd2515_amp_ready, relaxed) ? 1u : 0u,
++	    opd2515_bg_no_prime,
++	    os_atomic_load(&opd2515_bg_ready, relaxed) ? 1u : 0u,
 +	    (unsigned)sched_boot_pset->pset_id, (unsigned)opd2515_p_pset_id);
  }
  
  static bool
-@@ -6781,6 +6832,66 @@ sched_edge_qos_max_parallelism(int qos, uint64_t options)
+@@ -6781,6 +6887,101 @@ sched_edge_qos_max_parallelism(int qos, uint64_t options)
  	}
  }
  
@@ -151,6 +226,41 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 +	if (mode)   *mode   = opd2515_amp_mode;
 +	if (ready)  *ready  = os_atomic_load(&opd2515_amp_ready, acquire) ? 1u : 0u;
 +	if (p_pset) *p_pset = (opd2515_p_pset_id != PSET_ID_INVALID) ? (uint32_t)opd2515_p_pset_id : 0xffu;
++}
++
++/*
++ * T4.4 background placement policy accessors, consumed by the
++ * kern.opd2515_sched_bg_no_prime / kern.opd2515_sched_amp sysctls in
++ * bsd/dev/opd2515_sched_policy.c (patch 0043).
++ */
++void opd2515_sched_get_bg_policy(uint32_t *enabled, uint32_t *ready);
++void
++opd2515_sched_get_bg_policy(uint32_t *enabled, uint32_t *ready)
++{
++	if (enabled) *enabled = opd2515_bg_no_prime;
++	if (ready)   *ready   = os_atomic_load(&opd2515_bg_ready, acquire) ? 1u : 0u;
++}
++
++/*
++ * Runtime rollback hook. Takes effect on the next placement decision for the
++ * *preference* layer (sched_edge_clutch_bucket_group_preferred_pset); the Edge
++ * matrix gate programmed in sched_edge_cpu_init_completed() is deliberately not
++ * re-written here (that would need every pset lock held on a live system).
++ * Consequences:
++ *   enabled=0 at runtime -> reverts to the pre-T4.4 behaviour, i.e. UT/BG still
++ *     prefer E and E->P stays no_spill whenever opd2515_amp_mode != 0.
++ *   To let UT/BG occupy Prime again, boot with opd2515_bg_no_prime=0.
++ * Returns 0 on success, -1 on an out-of-range value.
++ */
++int opd2515_sched_set_bg_policy(uint32_t enabled);
++int
++opd2515_sched_set_bg_policy(uint32_t enabled)
++{
++	if (enabled > 1u) {
++		return -1;
++	}
++	os_atomic_store(&opd2515_bg_no_prime, enabled, release);
++	return 0;
 +}
 +
 +uint32_t opd2515_cluster_qos_mask(int cluster_id);

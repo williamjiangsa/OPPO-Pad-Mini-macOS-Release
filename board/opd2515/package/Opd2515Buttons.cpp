@@ -16,6 +16,33 @@
 //   - All MMIO accesses use noinline non-writeback ldr/str (Gunyah EL2 ISV=1 compliant).
 //   - Delivers native macOS Volume Up (0x00E9) / Volume Down (0x00EA) / Wake / Brightness combos
 //     via existing Opd2515TouchHid Consumer Control HID Report ID 4.
+//
+// Why the keys are still polled and not PMIC-interrupt driven (evaluated, deferred):
+//   Turning Power/Vol into a real interrupt source needs four facts, and three of them are
+//   not known anywhere in this tree, so there is nothing to validate an implementation against:
+//     1. PMIC side - enabling delivery means writing INT_EN_SET(0x15)/INT_SET_TYPE(0x11)/
+//        INT_POLARITY_{HIGH,LOW}(0x12/0x13)/INT_LATCHED_CLR(0x14) on pon_hlos@1300 over the
+//        SPMI write channel. `chnls@0x0c900000` + the EE=0 ownership test are already proven
+//        here by Opd2515Rtc.cpp's sdam@7100 writer, so the *bus* part is solved. The target is
+//        not: pon_hlos is the power-on/hard-reset controller (PS_HOLD, KPDPWR S1/S2 reset
+//        timers, RESET_TYPE). A mis-addressed byte there reconfigures reset behaviour, i.e. a
+//        tablet that reboots on power-press or cannot power off - recoverable only via EDL.
+//     2. Arbiter side - SPMI arb v8 accumulates peripheral IRQs in an SPMI_PIC block
+//        (OWNERm_ACC_STATUS / ACC_ENABLE / IRQ_STATUS / IRQ_CLEAR). Its base is NOT one of the
+//        five windows this board records (core/chnl_map/chnl_owner/obsrvr/chnls).
+//     3. GIC side - the EE=0 `periph_irq` SPI number for canoe is not recorded either.
+//        armcpu_spi_attach() itself is available and proven (UFS SPI 265, IPCC, VPU, XHCI),
+//        but attaching a *guessed* level-triggered INTID installs a handler that cannot ack
+//        the real source -> interrupt storm / hard hang.
+//     4. Wake side - for the key to wake the SoC after CX collapse the SPI must additionally
+//        be mapped through PDC (qcom,pdc-ranges), also unrecorded.
+//   `btn irqinfo` is the zero-write probe that collects exactly facts 1 and the ownership half
+//   of 2 from a live device (notably INT_PENDING_STS 0x19: if it tracks presses, XBL already
+//   enabled the PMIC-side interrupt and only the arbiter/GIC/PDC plumbing remains). Until that
+//   has been run on hardware, the poll loop stays, and the periodic-wake cost is cut by pacing
+//   it adaptively instead (see the kPollMs* block below).
+#include "Opd2515ButtonPaceProto.h"
+
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -67,6 +94,17 @@ constexpr uint8_t  kRegType        = 0x04u;
 constexpr uint8_t  kRegSubtype     = 0x05u;
 constexpr uint8_t  kRegIntRtSts    = 0x10u;
 
+// Readable half of the standard QPNP peripheral interrupt block. Only ever read via
+// the Observer channel by `btn irqinfo`; 0x14/0x15/0x16 (LATCHED_CLR / EN_SET / EN_CLR)
+// are write-only and are deliberately NOT touched - see the IRQ feasibility note above.
+constexpr uint8_t  kRegIntSetType  = 0x11u;
+constexpr uint8_t  kRegIntPolHigh  = 0x12u;
+constexpr uint8_t  kRegIntPolLow   = 0x13u;
+constexpr uint8_t  kRegIntLatchSts = 0x18u;
+constexpr uint8_t  kRegIntPendSts  = 0x19u;
+constexpr uint8_t  kRegIntMidSel   = 0x1au;
+constexpr uint8_t  kRegIntPriority = 0x1bu;
+
 constexpr uint8_t  kBitPower       = 1u << 7; // PON bit 7 (active HIGH)
 constexpr uint8_t  kBitResin       = 1u << 6; // PON bit 6 (active HIGH -> VolUp on OPD2515)
 constexpr uint8_t  kBitGpio        = 1u << 0; // PM8550 GPIO6 bit 0 (active LOW -> VolDown)
@@ -74,6 +112,47 @@ constexpr uint8_t  kBitGpio        = 1u << 0; // PM8550 GPIO6 bit 0 (active LOW 
 constexpr uint16_t kHidVolUp       = 0x00e9u;
 constexpr uint16_t kHidVolDown     = 0x00eau;
 constexpr uint16_t kHidPower       = 0x0030u;
+
+// ---------------------------------------------------------------------------
+// Adaptive screen-off poll pacing (periodic wake-source reduction).
+//
+// Screen-on behaviour is untouched. While the OLED is off the observer poll used to
+// run at a fixed 30 ms (33 wakeups/s forever), which is one of the periodic wake
+// sources that keeps the SoC from accumulating long idle windows. It now backs off
+// to kPollMsSlowDefault once the screen has been off for cfg.slowEntryMs and nothing
+// has happened for cfg.burstMs, and snaps back to the fast cadence on the first
+// non-idle sample. Rollback to the old fixed 30 ms: boot-arg `btn-poll-slow=0`
+// (or `=30`), or `btn poll off` on the USB console.
+//
+// The state machine itself lives in Opd2515ButtonPaceProto.h so it can be exercised
+// on the host by tests/btn_pace_host_test.cpp.
+// ---------------------------------------------------------------------------
+constexpr uint32_t kPollMsScreenOn      = opd2515_btn::kLegacyScreenOnMs; // 25 ms, OLED lit
+constexpr uint32_t kPollMsEdge          = opd2515_btn::kLegacyEdgeMs;     // 15 ms, debounce
+constexpr uint32_t kPollMsLpm           = opd2515_btn::kLegacyLpmMs;      // 150 ms, `pm sleep`
+constexpr uint32_t kPollMsScreenOffFast = opd2515_btn::kLegacyOffMs;      // 30 ms == rollback value
+constexpr uint32_t kPollMsSlowDefault   = 200u;  // adaptive screen-off idle period. 200 ms (not 300)
+                                                 // keeps the worst-case press->OLED-on path at
+                                                 // 200 ms detect + 45 ms release-confirm = 245 ms,
+                                                 // inside the <300 ms wake budget, while still
+                                                 // removing ~85% of this thread's timer wakeups.
+constexpr uint32_t kPollMsSlowMin       = 30u;   // <= fast means "adaptive disabled"
+constexpr uint32_t kPollMsSlowMax       = 1000u;
+constexpr uint32_t kSlowEntryMs         = 3000u; // stay fast for 3 s after screen-off (matches the
+                                                 // opd2515_buttons_is_sleep_paced() lock-render grace)
+constexpr uint32_t kBurstMs             = 1500u; // stay fast for 1.5 s after any non-idle sample
+
+opd2515_btn::PaceConfig makePaceConfig(uint32_t slowMs) {
+    opd2515_btn::PaceConfig cfg;
+    cfg.screenOnMs  = kPollMsScreenOn;
+    cfg.edgeMs      = kPollMsEdge;
+    cfg.lpmMs       = kPollMsLpm;
+    cfg.offFastMs   = kPollMsScreenOffFast;
+    cfg.offSlowMs   = slowMs;
+    cfg.slowEntryMs = kSlowEntryMs;
+    cfg.burstMs     = kBurstMs;
+    return cfg;
+}
 
 enum PwrMode : uint32_t {
     kPwrToggle = 0, // Tablet-style toggle: ON -> Lock+OLED off; OFF -> OLED on+full wake
@@ -149,13 +228,32 @@ struct ButtonState {
     uint32_t pwrCount;
     uint32_t volUpCount;
     uint32_t volDownCount;
+
+    // Adaptive screen-off pacing. slowMs <= kPollMsScreenOffFast disables it entirely.
+    volatile uint32_t slowMs;
+    uint32_t slowPolls;   // samples taken at the slow cadence
+    uint32_t fastPolls;   // samples taken at 15/25/30 ms
+    uint32_t burstEnters; // slow -> fast transitions caused by a non-idle sample
 };
 
 static ButtonState gBtn = {
     false, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0,
     nullptr, nullptr, 0, 0, 0, 1, 0, kPwrToggle, 1,
-    0, 0xff, 0, 0, 0, 0, 0, 0
+    0, 0xff, 0, 0, 0, 0, 0, 0,
+    kPollMsSlowDefault, 0, 0, 0
 };
+
+// Milliseconds the OLED has been off, or 0 while it is lit / before the first transition.
+uint32_t screenOffElapsedMs() {
+    if (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) == 0u) return 0u;
+    const uint64_t since = __atomic_load_n(&gScreenOffSinceAbs, __ATOMIC_ACQUIRE);
+    const uint64_t now = mach_absolute_time();
+    if (since == 0ULL || now <= since) return 0u;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(now - since, &ns);
+    const uint64_t ms = ns / NSEC_PER_MSEC;
+    return (ms > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(ms);
+}
 
 // Pure read-only discovery (0 MMIO writes). Safe to run automatically at boot.
 void discoverButtonsReadOnly() {
@@ -379,8 +477,17 @@ void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
     bool comboUsed = false;
-    sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d)\r\n",
-                         gBtn.ponApid, gBtn.volDownApid);
+    // True while the *previous* IOSleep ran at the slow screen-off cadence. A press can then no
+    // longer be confirmed by a second sample within human reaction time, so the slow phase accepts
+    // an edge on a single sample and immediately drops back to the fast cadence to track the rest
+    // of the press/release sequence. This is safe against observer failures by construction:
+    // readLiveMask() leaves pon=0 / gpio=0xff on a failed read, which decodes to "no key pressed"
+    // for both the active-HIGH PON bits and the active-LOW GPIO bit, so a read error can never
+    // synthesize a press - only drop one.
+    opd2515_btn::PaceState pace;
+    pace.init();
+    sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d slow=%ums)\r\n",
+                         gBtn.ponApid, gBtn.volDownApid, __atomic_load_n(&gBtn.slowMs, __ATOMIC_ACQUIRE));
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
@@ -401,22 +508,29 @@ void buttonPollThread(void *, wait_result_t) {
             candMask = raw;
             candCnt = 1u;
         }
-        if (candCnt >= 2u && candMask != stableMask) {
+        // Two identical samples are required at every fast cadence (unchanged). Only a sample that
+        // arrives right after a slow-cadence sleep is accepted on its own - waiting for a second
+        // 250 ms sample would turn every press into a >=500 ms hold.
+        const uint32_t needStable = opd2515_btn::paceNeedStable(pace);
+        if (candCnt >= needStable && candMask != stableMask) {
             uint32_t prev = stableMask;
             stableMask = candMask;
             gBtn.pressMask = stableMask;
             handleButtonTransition(prev, stableMask, comboUsed);
         }
-        const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
-        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
-        uint32_t pollMs = 25u;
-        if (candMask != stableMask) {
-            pollMs = 15u; // Fast debounce confirmation once any edge is seen
-        } else if (lpmSleep) {
-            pollMs = 150u; // B5 LPM sleep benchmark backoff
-        } else if (screenOff) {
-            pollMs = 30u; // Responsive enough to catch short ~50-120ms power taps while screen is off
-        }
+
+        opd2515_btn::PaceInput pin;
+        pin.rawMask     = raw;
+        pin.edgePending = (candMask != stableMask);
+        pin.lpmSleeping = (opd2515_lpm_is_sleeping() != 0);
+        pin.screenOff   = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
+        pin.screenOffMs = screenOffElapsedMs();
+        const opd2515_btn::PaceConfig cfg =
+            makePaceConfig(__atomic_load_n(&gBtn.slowMs, __ATOMIC_ACQUIRE));
+        const uint32_t pollMs = opd2515_btn::paceStep(cfg, pace, pin);
+        gBtn.slowPolls   = pace.slowPolls;
+        gBtn.fastPolls   = pace.fastPolls;
+        gBtn.burstEnters = pace.burstEnters;
         IOSleep(pollMs);
     }
     opd2515_hid_consumer_set(0);
@@ -433,6 +547,7 @@ enum BtnCmdMode : uint32_t {
     kCmdScan   = 4,
     kCmdTapPwr = 5,
     kCmdRtcRo  = 6,
+    kCmdIrqInfo = 7,
 };
 
 volatile uint32_t gCmdBusy = 0;
@@ -454,6 +569,54 @@ void btnCmdWorker(void *, wait_result_t) {
             gBtn.running, gBtn.polls, gBtn.readErrs, gBtn.lastPonSts, gBtn.lastGpioSts, gBtn.pressMask,
             gBtn.pwrCount, gBtn.volUpCount, gBtn.volDownCount, kPmNames[pm],
             __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE), gBtn.swapVol, gBtn.dynamicVol, gBtn.displayRot * 90u);
+        const uint32_t slow = __atomic_load_n(&gBtn.slowMs, __ATOMIC_ACQUIRE);
+        const uint32_t fastP = gBtn.fastPolls, slowP = gBtn.slowPolls;
+        const uint32_t totalP = (fastP + slowP) ? (fastP + slowP) : 1u;
+        sm8845_usbcon_printf(
+            "[btn] pacing: on=%ums edge=%ums lpm=%ums off_fast=%ums off_slow=%ums(%s) entry=%ums burst=%ums"
+            " | samples fast=%u slow=%u (%u%% slow) bursts=%u offFor=%ums\r\n",
+            kPollMsScreenOn, kPollMsEdge, kPollMsLpm, kPollMsScreenOffFast, slow,
+            (slow > kPollMsScreenOffFast) ? "adaptive" : "disabled",
+            kSlowEntryMs, kBurstMs, fastP, slowP, (slowP * 100u) / totalP,
+            gBtn.burstEnters, screenOffElapsedMs());
+    } else if (mode == kCmdIrqInfo) {
+        // ZERO-WRITE feasibility probe for the deferred PMIC-interrupt route (see file header).
+        // Reads only the readable half of the QPNP interrupt block plus the arbiter ownership
+        // fields; writes nothing anywhere, so it is safe to run on a production device.
+        sm8845_usbcon_printf("\r\n[btn] === PMIC IRQ feasibility probe (0 writes) ===\r\n");
+        auto dumpIrq = [](const char *tag, int32_t apid, uint32_t own, uint32_t map) {
+            if (apid < 0) {
+                sm8845_usbcon_printf("[btn]   %-7s: APID not found\r\n", tag);
+                return;
+            }
+            const uint32_t ee = own & 7u;
+            const bool irqOwner = ((map >> 31) != 0u);
+            uint8_t setType = 0, polHi = 0, polLo = 0, latch = 0, pend = 0, mid = 0, prio = 0, rt = 0;
+            int rcS = spmiObsRead8(apid, kRegIntSetType,  setType);
+            int rcH = spmiObsRead8(apid, kRegIntPolHigh,  polHi);
+            int rcL = spmiObsRead8(apid, kRegIntPolLow,   polLo);
+            int rcA = spmiObsRead8(apid, kRegIntLatchSts, latch);
+            int rcP = spmiObsRead8(apid, kRegIntPendSts,  pend);
+            int rcM = spmiObsRead8(apid, kRegIntMidSel,   mid);
+            int rcR = spmiObsRead8(apid, kRegIntPriority, prio);
+            int rcT = spmiObsRead8(apid, kRegIntRtSts,    rt);
+            sm8845_usbcon_printf(
+                "[btn]   %-7s APID=%d own=0x%x ee=%u irq_owner=%u write_chan=%s\r\n"
+                "[btn]            SET_TYPE=0x%02x(%d) POL_HI=0x%02x(%d) POL_LO=0x%02x(%d) MID_SEL=0x%02x(%d) PRIO=0x%02x(%d)\r\n"
+                "[btn]            RT_STS=0x%02x(%d) LATCHED_STS=0x%02x(%d) PENDING_STS=0x%02x(%d)\r\n",
+                tag, apid, own, ee, irqOwner ? 1u : 0u,
+                (ee == 0u) ? "APPS-EE0-OWNED" : "NOT-OWNED-BY-EE0",
+                setType, rcS, polHi, rcH, polLo, rcL, mid, rcM, prio, rcR,
+                rt, rcT, latch, rcA, pend, rcP);
+        };
+        dumpIrq("PON", gBtn.ponApid, gBtn.ponOwner, gBtn.ponMap);
+        dumpIrq("VOLDOWN", gBtn.volDownApid, gBtn.volDownOwner, gBtn.volDownMap);
+        sm8845_usbcon_printf(
+            "[btn]   Next steps need facts this tree does NOT have: SPMI_PIC base, EE0 periph_irq\r\n"
+            "[btn]   GIC SPI number, and the PDC range for it. Capture them from the Android\r\n"
+            "[btn]   live DTS (spmi@c400000 reg/reg-names/interrupts + pdc ranges) before any write.\r\n"
+            "[btn]   If PENDING_STS tracks a physical press here, the PMIC side is already enabled\r\n"
+            "[btn]   by XBL and only the arbiter/GIC/PDC plumbing is missing.\r\n");
     } else if (mode == kCmdScan) {
         // Dump all SID 0 and SID 1 APIDs matching PON/GPIO ranges purely read-only
         volatile uint8_t *cmap = nullptr, *own = nullptr;
@@ -605,12 +768,44 @@ int opd2515BtnUsbconCmd(const char *line) {
             "  btn scan         - list SID0/SID1 PON & GPIO APIDs in chnl_map (0 writes)\r\n"
             "  btn probe        - read TYPE/SUBTYPE/RT_STS via SPMI v8 Observer\r\n"
             "  btn watch        - live-print physical key presses for 8 seconds\r\n"
+            "  btn irqinfo      - PMIC IRQ feasibility probe: EE ownership + INT_* regs (0 writes)\r\n"
             "  btn start | stop - start/stop 40Hz native HID Volume/Power/Brightness polling\r\n"
+            "  btn poll <ms|off>- screen-off idle poll period (30..1000 ms, off = fixed 30 ms)\r\n"
             "  btn pwr <toggle|wake|lock|power|bl> - set Power short-press action (default: toggle)\r\n"
             "  btn tap          - simulate a physical Power short-press\r\n"
             "  btn swap <0|1>   - swap VolUp/VolDown mapping\r\n");
         return 1;
     }
+    if (strncmp(arg, "poll", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {
+        const char *v = arg + 4;
+        while (*v == ' ') ++v;
+        if (*v != '\0') {
+            uint32_t ms = 0u;
+            bool valid = true;
+            if (strcmp(v, "off") == 0 || strcmp(v, "0") == 0) {
+                ms = kPollMsScreenOffFast; // rollback: fixed legacy 30 ms screen-off polling
+            } else {
+                for (const char *d = v; *d != '\0'; ++d) {
+                    if (*d < '0' || *d > '9') { valid = false; break; }
+                    ms = ms * 10u + static_cast<uint32_t>(*d - '0');
+                    if (ms > kPollMsSlowMax) { ms = kPollMsSlowMax; break; }
+                }
+                if (ms < kPollMsSlowMin) ms = kPollMsSlowMin;
+            }
+            if (!valid) {
+                sm8845_usbcon_printf("\r\n[btn] usage: btn poll <%u..%u ms | off>\r\n",
+                                     kPollMsSlowMin, kPollMsSlowMax);
+                return 1;
+            }
+            __atomic_store_n(&gBtn.slowMs, ms, __ATOMIC_RELEASE);
+        }
+        const uint32_t cur = __atomic_load_n(&gBtn.slowMs, __ATOMIC_ACQUIRE);
+        sm8845_usbcon_printf("\r\n[btn] screen-off idle poll = %u ms (%s; on=%ums edge=%ums lpm=%ums off_fast=%ums)\r\n",
+                             cur, (cur > kPollMsScreenOffFast) ? "adaptive" : "fixed/legacy",
+                             kPollMsScreenOn, kPollMsEdge, kPollMsLpm, kPollMsScreenOffFast);
+        return 1;
+    }
+    if (strcmp(arg, "irqinfo") == 0) { launchCmd(kCmdIrqInfo); return 1; }
     if (strcmp(arg, "scan") == 0)  { launchCmd(kCmdScan);  return 1; }
     if (strcmp(arg, "probe") == 0) { launchCmd(kCmdProbe); return 1; }
     if (strcmp(arg, "watch") == 0) { launchCmd(kCmdWatch); return 1; }
@@ -657,6 +852,26 @@ void btnAutoInitThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     IOLog("OPD2515-BTN: SPMI v8.0 RO scan: ver=0x%08x maxApids=%u valid=%u PON=APID%d VOLDOWN=APID%d\n",
           gBtn.spmiVer, gBtn.maxApids, gBtn.validApids, gBtn.ponApid, gBtn.volDownApid);
+
+    // boot-arg `btn-poll-slow=<ms>`: screen-off idle observer period.
+    //   unset  -> kPollMsSlowDefault (200 ms adaptive)
+    //   0 / 30 -> rollback to the legacy fixed 30 ms screen-off polling
+    //   else   -> clamped to [kPollMsSlowMin, kPollMsSlowMax]
+    unsigned slow = kPollMsSlowDefault;
+    if (PE_parse_boot_argn("btn-poll-slow", &slow, sizeof(slow))) {
+        if (slow == 0u) {
+            slow = kPollMsScreenOffFast;
+        } else if (slow < kPollMsSlowMin) {
+            slow = kPollMsSlowMin;
+        } else if (slow > kPollMsSlowMax) {
+            slow = kPollMsSlowMax;
+        }
+    }
+    __atomic_store_n(&gBtn.slowMs, static_cast<uint32_t>(slow), __ATOMIC_RELEASE);
+    IOLog("OPD2515-BTN: screen-off idle poll = %u ms (%s), screen-on stays %u ms\n",
+          static_cast<uint32_t>(slow),
+          (slow > kPollMsScreenOffFast) ? "adaptive" : "fixed/legacy", kPollMsScreenOn);
+
     unsigned autoStart = 0;
     if (PE_parse_boot_argn("buttons", &autoStart, sizeof(autoStart)) && autoStart != 0 &&
         (gBtn.ponApid >= 0 || gBtn.volDownApid >= 0)) {
