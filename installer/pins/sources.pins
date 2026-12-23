@@ -1,11 +1,38 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Installer.img source tarball pins.
-# Format: <sha256> <bytes> <filename>  (same as scripts/firmware_pins.py)
-# All-zero digest = placeholder slot.  fetch_sources refuses these unless
-# --allow-placeholder-pins is passed.  --check-pins-only accepts them.
-0000000000000000000000000000000000000000000000000000000000000000 1 aosp-gki.tar.gz
-0000000000000000000000000000000000000000000000000000000000000000 1 busybox-arm64.tar.gz
-0000000000000000000000000000000000000000000000000000000000000000 1 python311-arm64.tar.gz
-0000000000000000000000000000000000000000000000000000000000000000 1 ipsw-linux-arm64.tar.gz
-0000000000000000000000000000000000000000000000000000000000000000 1 gptfdisk-sgdisk.tar.gz
-0000000000000000000000000000000000000000000000000000000000000000 1 f2fs-shrink-arm64.tar.gz
+# installer.img source/artifact pins.
+#
+# Format: <sha256> <bytes> <filename>   (same parser as scripts/firmware_pins.py)
+# Download locations ride along in comments that the pin parser ignores:
+#   # url <filename> <url>
+#
+# A digest of 64 ASCII zeros is a placeholder slot: fetch_sources refuses it
+# unless --allow-placeholder-pins is passed.
+#
+# KMI note: the device runs the android16-6.12 GKI branch -- see
+# docs/UNLOCK_AND_ROOT_GUIDE.md, which loads an "android16-6.12" KernelSU LKM.
+# The kernel tree is cloned by the fetch stage (git, not a tarball) because
+# android.googlesource.com is unreachable from some networks; the AOSP GitHub
+# mirror is used instead and is pinned by branch + commit in toolchain notes.
+
+# --- Go static binary: Apple IPSW/AEA handling on-device -----------------
+# url ipsw-linux-arm64.tar.gz https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_arm64.tar.gz
+86565e70f600e0dd198ef7249896cf114259f2e6b8267f406356ec96fdd2124d 44068653 ipsw-linux-arm64.tar.gz
+
+# --- CPython 3.11 for aarch64 (the backend runtime inside initramfs) -----
+# url python311-arm64.tar.gz https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.11.18%2B20261215-aarch64-unknown-linux-gnu-install_only.tar.gz
+5600ee81f8844e91c346836cacb9bfd25fb049a1c7c39441388cb3db1040f442 45217745 python311-arm64.tar.gz
+
+# --- BusyBox source (cross-built static; provides /bin/sh and ~400 applets)
+# url busybox-src.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 2525473 busybox-src.tar.bz2
+
+# --- gptfdisk source (sgdisk, used by the gpt step) ----------------------
+# url gptfdisk-sgdisk.tar.gz https://downloads.sourceforge.net/gptfdisk/gptfdisk-1.0.10.tar.gz
+2abed61bc6d2b9ec498973c0440b8b804b7a72d7144069b5a9209b2ad693a282 220787 gptfdisk-sgdisk.tar.gz
+
+# --- UniXNU dual-boot tooling, pinned at commit ---------------------------
+# Upstream: github.com/GuangYiDing/UniXNU @ 3af18800f86683b054043c6ef3f87f511f7dd3d2
+# url f2fs-shrink.c https://raw.githubusercontent.com/GuangYiDing/UniXNU/3af18800f86683b054043c6ef3f87f511f7dd3d2/scripts/dual_sys/f2fs-shrink.c
+8e4a756951f691849a4c95d0a775d26cdafaa9dd638aeb8b417425ce74b91aa7 9694 f2fs-shrink.c
+# url gpt.py https://raw.githubusercontent.com/GuangYiDing/UniXNU/3af18800f86683b054043c6ef3f87f511f7dd3d2/scripts/dual_sys/gpt.py
+d0864fd6f7caf3ffa54d9a52ab93e3eb1a2a4a02c5263ee2119be71f37d33498 6937 gpt.py

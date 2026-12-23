@@ -1,0 +1,103 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# PID 1 for installer.img.
+#
+# The image is started with `fastboot boot installer.img`, so nothing on the
+# device has been written yet and there is no module tree: everything this
+# script needs must be built into the kernel (see fragments/installer.config.fragment).
+#
+# Order matters:
+#   1. pseudo filesystems, so /dev and /sys exist at all
+#   2. USB gadget serial console, because the panel is dark until vendor .ko
+#      modules are loaded and this is the only way to see a failure
+#   3. vendor modules pulled off the device's own partitions (never shipped)
+#   4. the Python backend, talking NDJSON to the LVGL UI
+
+set -u
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+log() { echo "[init] $*"; }
+
+mount -t proc     none /proc
+mount -t sysfs    none /sys
+mount -t devtmpfs none /dev 2>/dev/null || true
+mkdir -p /dev/pts && mount -t devpts none /dev/pts 2>/dev/null || true
+mount -t tmpfs    none /tmp
+
+log "installer.img boot: $(uname -srm)"
+
+# --- USB gadget ACM console ------------------------------------------------
+# Best effort: if configfs or the UDC is missing we continue headless rather
+# than wedging before the UI ever comes up.
+setup_usb_console() {
+    mount -t configfs none /sys/kernel/config 2>/dev/null || return 1
+    g=/sys/kernel/config/usb_gadget/installer
+    mkdir -p "$g" 2>/dev/null || return 1
+    echo 0x18d1 > "$g/idVendor"  2>/dev/null
+    echo 0xd001 > "$g/idProduct" 2>/dev/null
+    mkdir -p "$g/strings/0x409"
+    echo "OPD2515"        > "$g/strings/0x409/manufacturer" 2>/dev/null
+    echo "installer.img"  > "$g/strings/0x409/product"      2>/dev/null
+    mkdir -p "$g/configs/c.1/strings/0x409"
+    echo "console" > "$g/configs/c.1/strings/0x409/configuration" 2>/dev/null
+    mkdir -p "$g/functions/acm.GS0" 2>/dev/null || return 1
+    ln -s "$g/functions/acm.GS0" "$g/configs/c.1/" 2>/dev/null
+    udc=$(ls /sys/class/udc 2>/dev/null | head -1)
+    [ -n "$udc" ] || return 1
+    echo "$udc" > "$g/UDC" 2>/dev/null || return 1
+    log "USB ACM console up on $udc (/dev/ttyGS0)"
+}
+setup_usb_console || log "USB console unavailable (continuing)"
+
+# --- Vendor modules from the device's own partitions -----------------------
+# Compliance: display/touch/wifi .ko files are read off this very device and
+# never redistributed, exactly like scripts/extract_vendor_fw.sh does for
+# firmware blobs.  Load order matters (socinfo -> bus -> panel -> touch).
+load_vendor_modules() {
+    md=/tmp/vendor-modules
+    mkdir -p "$md" /mnt/vendor_dlkm
+    for p in /dev/block/by-name/vendor_dlkm /dev/block/by-name/vendor_dlkm_a; do
+        [ -e "$p" ] || continue
+        if mount -t erofs -o ro "$p" /mnt/vendor_dlkm 2>/dev/null ||
+           mount -t ext4  -o ro "$p" /mnt/vendor_dlkm 2>/dev/null; then
+            log "mounted $p for vendor modules"
+            cp -a /mnt/vendor_dlkm/lib/modules/* "$md"/ 2>/dev/null
+            umount /mnt/vendor_dlkm 2>/dev/null
+            break
+        fi
+    done
+    [ -d "$md" ] && [ -n "$(ls -A "$md" 2>/dev/null)" ] || { log "no vendor modules found"; return 1; }
+    # depmod-less best-effort insmod: retry until no further progress, so we do
+    # not have to hard-code the dependency graph of a vendor tree we do not own.
+    pass=1
+    while [ "$pass" -le 6 ]; do
+        before=$(lsmod | wc -l)
+        for ko in $(find "$md" -name '*.ko' 2>/dev/null); do
+            insmod "$ko" 2>/dev/null && log "insmod $(basename "$ko")"
+        done
+        after=$(lsmod | wc -l)
+        [ "$after" = "$before" ] && break
+        pass=$((pass + 1))
+    done
+    log "vendor modules loaded: $(( $(lsmod | wc -l) - 1 ))"
+}
+load_vendor_modules || log "vendor module load skipped"
+
+# --- Hand off to the installer backend + UI --------------------------------
+export PYTHONPATH=/usr/lib/installer:/opt/scripts
+export PYTHONDONTWRITEBYTECODE=1
+BACKEND="/usr/bin/python3 /usr/lib/installer/backend/installerd.py"
+UI=/usr/bin/installer-ui
+
+if [ -x "$UI" ]; then
+    log "starting UI + backend"
+    # UI owns the framebuffer and speaks NDJSON to the backend over a pipe.
+    "$UI" --backend-cmd "$BACKEND" 2>/dev/console
+else
+    log "no UI binary; starting backend on the serial console"
+    $BACKEND --frontend stdio
+fi
+rc=$?
+log "installer exited rc=$rc — dropping to shell (reboot to retry)"
+exec /bin/sh
