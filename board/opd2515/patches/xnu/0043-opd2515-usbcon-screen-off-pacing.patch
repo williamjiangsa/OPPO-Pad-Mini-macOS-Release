@@ -1,0 +1,59 @@
+From: OPD2515 Bring-Up <noreply@opd2515.local>
+Subject: [PATCH 43] opd2515: usbcon screen-off sleep-pacing (relax idle DWC3 poll)
+
+---
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -40,6 +40,10 @@ extern volatile int32_t armcpu_smp_psci_rc[8], armcpu_psci[4];
+ extern volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];
+ extern volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;
+ extern int (*PE_halt_restart)(unsigned int type);
++/* Opd2515Buttons package predicate: true only in the deep sleep-paced regime
++ * (screen off + post-grace / LPM sleeping). Safe to call before Buttons init
++ * (returns 0 == not paced). Linked from the same kernel Mach-O (see patch 0014). */
++extern int opd2515_buttons_is_sleep_paced(void);
+ 
+ /* IOPlatformExpert.h halt/restart action types (kPE*CPU) */
+ #define OPD_PE_HALT_CPU                      0u
+@@ -1908,6 +1912,11 @@ bring_up(void)
+ 
+ static uint64_t usbcon_quiet_until;
+ static uint32_t usbcon_sysctl_req; /* 1=reboot gbl, 2=reboot plain, 3=soft reconnect */
++/* Screen-off sleep-pacing: when idle and genuinely sleep-paced, relax the poll
++ * cadence (like quiet) to cut DWC3 MMIO wakeups, but never below this ceiling so
++ * host RX / auto-reconnect still resume within one tick. Runtime retunable via
++ * kern.opd2515_usbcon_paced_poll_ms (0=off) for bring-up A/B; no new boot-arg. */
++static uint32_t usbcon_paced_poll_ms = 250u;
+ 
+ void
+ sm8845_usbcon_set_quiet(uint32_t sec)
+@@ -2112,6 +2121,12 @@ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
+     0, 0, sysctl_opd2515_usbcon_reconnect, "I",
+     "OPD2515 DWC3 USB console soft-reconnect trigger (1=reconnect)");
+ 
++/* Hot-tunable screen-off sleep-pacing poll ceiling (ms). 0 disables pacing and
++ * restores the plain 4ms idle cadence for bring-up A/B verification. */
++SYSCTL_UINT(_kern, OID_AUTO, opd2515_usbcon_paced_poll_ms,
++    CTLFLAG_RW, &usbcon_paced_poll_ms, 250u,
++    "OPD2515 USB console idle poll (ms) while sleep-paced (0=off, 250=default)");
++
+ static void
+ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
+@@ -2188,6 +2203,16 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 					os_atomic_store(&usbcon_quiet_until, 0ull, release);
+ 				}
+ 			}
++			/* Screen-off sleep pacing: relax the idle poll while genuinely
++			 * sleep-paced, only when no host RX fired and nothing is queued or
++			 * in flight to TX (so debug output never stalls and host RX wakes
++			 * the loop on the next tick). Auto-reconnect stays active because
++			 * it is measured on absolute time, not on this cadence. */
++			if (ms == 4u && usbcon_paced_poll_ms > 4u &&
++			    opd2515_buttons_is_sleep_paced() != 0 &&
++			    ring_pending() == 0 && !u.ep[P_IN].busy) {
++				ms = usbcon_paced_poll_ms;
++			}
+ 		}
+ 
+ 		/* Auto soft-reconnect on sustained disconnect or host U3 suspend (disabled during sleep quiet). */
