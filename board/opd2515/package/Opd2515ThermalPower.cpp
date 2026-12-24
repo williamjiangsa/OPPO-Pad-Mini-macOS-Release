@@ -528,6 +528,7 @@ struct Stage7GovState {
 };
 
 static Stage7GovState gGov = {};
+static opd2515_lpm_bridge::LpmKernelState gLpmBridge = {};
 
 // ============================================================================
 // 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
@@ -705,6 +706,28 @@ static const char *thermalProfileName(uint8_t p) {
     if (p == kThermalProfilePerf)   return "perf";
     if (p == kThermalProfileLegacy) return "legacy";
     return "bal";
+}
+
+static void applyThermalProfile(uint8_t p);
+
+// User-facing profile apply (sysctl thermal_profile + `thermal profile` serial).
+// LPM's own 0<->1 transition calls applyThermalProfile() directly so it does
+// not rewrite the restore snapshot via this path.
+static int applyUserThermalProfile(uint32_t p) {
+    if (p > kThermalProfileLegacy) return -1;
+    opd2515_lpm_bridge::LpmKernelState st = {};
+    st.lpmOn            = __atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE);
+    st.savedUserProfile = __atomic_load_n(&gLpmBridge.savedUserProfile, __ATOMIC_ACQUIRE);
+    st.savedValid       = __atomic_load_n(&gLpmBridge.savedValid, __ATOMIC_ACQUIRE);
+    const auto d = opd2515_lpm_bridge::lpmEvaluateUserProfileWrite(st, p);
+    opd2515_lpm_bridge::lpmCommitUserProfileWrite(&st, d);
+    if (d.updateSaved) {
+        __atomic_store_n(&gLpmBridge.savedUserProfile, st.savedUserProfile, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLpmBridge.savedValid, st.savedValid, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
+    applyThermalProfile(static_cast<uint8_t>(p));
+    return 0;
 }
 
 __attribute__((noinline))
@@ -1920,14 +1943,11 @@ static int parseStage7Cmd(const char *line) {
         const char *p = line + 15;
         while (*p == ' ') p++;
         if (strcmp(p, "bal") == 0 || strcmp(p, "balanced") == 0 || strcmp(p, "0") == 0) {
-            __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-            applyThermalProfile(kThermalProfileBalanced);
+            (void)applyUserThermalProfile(kThermalProfileBalanced);
         } else if (strcmp(p, "perf") == 0 || strcmp(p, "performance") == 0 || strcmp(p, "1") == 0) {
-            __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-            applyThermalProfile(kThermalProfilePerf);
+            (void)applyUserThermalProfile(kThermalProfilePerf);
         } else if (strcmp(p, "legacy") == 0 || strcmp(p, "2") == 0) {
-            __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-            applyThermalProfile(kThermalProfileLegacy);
+            (void)applyUserThermalProfile(kThermalProfileLegacy);
         }
         const uint8_t cur = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
         const ThermalPolicyParams &pol = thermalPolicyParams(cur);
@@ -2247,8 +2267,6 @@ static int parseStage7Cmd(const char *line) {
 // (`regChild(..., kRwIntRoot)` -> kern.opd2515.lpm). Does not touch
 // govThreadMain / govTickOnce thermal or frequency math.
 // ----------------------------------------------------------------------------
-static opd2515_lpm_bridge::LpmKernelState gLpmBridge = {};
-
 static int sysctlLpm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(__atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE));
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -2335,10 +2353,7 @@ extern "C" uint32_t opd2515_thermal_get_profile_gen(void) {
 }
 
 extern "C" int opd2515_thermal_set_profile(uint32_t p) {
-    if (p > kThermalProfileLegacy) return -1;
-    __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-    applyThermalProfile(static_cast<uint8_t>(p));
-    return 0;
+    return applyUserThermalProfile(p);
 }
 
 extern "C" uint32_t opd2515_ddr_get_auto(void) {

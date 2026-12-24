@@ -617,6 +617,10 @@ static int sysctlSubsystems(struct sysctl_oid *, void *, int, struct sysctl_req 
 }
 
 static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    // Existing RW (CTLFLAG_ANYBODY) node. Writes go through set_profile, which
+    // retargets the LPM 1->0 restore snapshot if kern.opd2515.lpm is latched
+    // (see Opd2515LpmBridge.h lpmEvaluateUserProfileWrite). Reject anything
+    // outside Balanced/Perf/Legacy (0/1/2).
     int32_t val = static_cast<int32_t>(opd2515_thermal_get_profile());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {

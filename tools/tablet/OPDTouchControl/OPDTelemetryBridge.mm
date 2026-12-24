@@ -18,16 +18,19 @@
 #include <sys/sysctl.h>
 #include <time.h>
 
-// Readable OPP-residency properties live in this TU only (header not in this
-// change-set). Swift UI will not see them until OPDTelemetryBridge.h is updated.
-@interface OPDCoreTelemetrySample ()
-@property (nonatomic, assign) BOOL cpuOppHistAvailable;
-@property (nonatomic, copy) NSArray<NSDictionary *> *cpuOpp;
-@end
-
 @implementation OPDSubsysKv @end
 @implementation OPDSubsysEntry @end
-@implementation OPDCoreTelemetrySample @end
+@implementation OPDCpuOppDomain @end
+@implementation OPDCoreTelemetrySample
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _cpuOpp = @[];
+        _cpuOppHistAvailable = NO;
+    }
+    return self;
+}
+@end
 @implementation OPDTelemetryHistoryPoint @end
 
 // v1 core telemetry ended at the health ledger (296 B). v2 appends the OPP
@@ -74,8 +77,8 @@ static bool parseCoreTelemetryPrefix(const void *buf, size_t got, Opd2515CoreTel
     return true;
 }
 
-static NSArray<NSDictionary *> *cpuOppArrayFromRaw(const Opd2515CoreTelemetryV1 *raw) {
-    NSMutableArray<NSDictionary *> *opp = [NSMutableArray arrayWithCapacity:OPD_CPU_OPP_DOMAINS];
+static NSArray<OPDCpuOppDomain *> *cpuOppArrayFromRaw(const Opd2515CoreTelemetryV1 *raw) {
+    NSMutableArray<OPDCpuOppDomain *> *opp = [NSMutableArray arrayWithCapacity:OPD_CPU_OPP_DOMAINS];
     for (uint32_t d = 0; d < OPD_CPU_OPP_DOMAINS; ++d) {
         uint32_t n = raw->cpuLevelCount[d];
         if (n > OPD_CPU_OPP_LEVELS) n = OPD_CPU_OPP_LEVELS;
@@ -85,14 +88,27 @@ static NSArray<NSDictionary *> *cpuOppArrayFromRaw(const Opd2515CoreTelemetryV1 
             [khz addObject:@(raw->cpuLevelKhz[d][i])];
             [ms addObject:@(raw->cpuResidencyMs[d][i])];
         }
-        [opp addObject:@{
-            @"domain": @(d),
-            @"curLevelIdx": @(raw->cpuCurLevelIdx[d]),
-            @"levelsKhz": khz,
-            @"residencyMs": ms
-        }];
+        OPDCpuOppDomain *row = [[OPDCpuOppDomain alloc] init];
+        row.domain = d;
+        row.curLevelIdx = raw->cpuCurLevelIdx[d];
+        row.levelsKhz = khz;
+        row.residencyMs = ms;
+        [opp addObject:row];
     }
     return opp;
+}
+
+static NSArray<NSDictionary *> *cpuOppJsonArray(NSArray<OPDCpuOppDomain *> *opp) {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:opp.count];
+    for (OPDCpuOppDomain *d in opp) {
+        [out addObject:@{
+            @"domain": @(d.domain),
+            @"curLevelIdx": @(d.curLevelIdx),
+            @"levelsKhz": d.levelsKhz ?: @[],
+            @"residencyMs": d.residencyMs ?: @[]
+        }];
+    }
+    return out;
 }
 
 static constexpr NSUInteger kMaxHistoryPoints = 900; // 15 min @ 1 Hz (~86 KiB)
@@ -603,6 +619,22 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
 - (BOOL)setHallEnable:(BOOL)enable { return writeSysctlInt("kern.opd2515.hall_enable", enable ? 1 : 0); }
 - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
 - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
+- (int32_t)readThermalProfile {
+    int32_t v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("kern.opd2515.thermal_profile", &v, &sz, NULL, 0) != 0) return -1;
+    return v;
+}
+- (BOOL)setThermalProfile:(int32_t)profile {
+    if (profile < 0 || profile > 2) return NO;
+    return writeSysctlInt("kern.opd2515.thermal_profile", profile);
+}
+- (int32_t)readLpm {
+    int32_t v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("kern.opd2515.lpm", &v, &sz, NULL, 0) != 0) return -1;
+    return v;
+}
 - (int32_t)readUsbOtgMode { return readSysctlInt("kern.opd2515.usb_otg", -1); }
 - (BOOL)setUsbOtgMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.usb_otg", mode); }
 - (int32_t)readUsbIdleTimeoutSec { return readSysctlInt("kern.opd2515.usb_idle_timeout", -1); }
@@ -850,7 +882,7 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
             @"smmuErrCount": @(s.smmuErrCount),
             @"subsysFaultMask": [NSString stringWithFormat:@"0x%x", s.subsysFaultMask],
             @"cpuOppHistAvailable": @(s.cpuOppHistAvailable),
-            @"cpuOpp": s.cpuOpp ?: @[]
+            @"cpuOpp": cpuOppJsonArray(s.cpuOpp ?: @[])
         },
         @"smmu": smmuList,
         @"subsystems": subList,
@@ -881,9 +913,9 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
                      s.socPct, s.powerMw, s.vbatMv, s.ibatMa, s.chgLimitOn ? "ON" : "OFF", s.chgLimitPct];
     if (s.cpuOppHistAvailable && s.cpuOpp.count > 0) {
         [md appendString:@"- **CPU OPP residency**:\n"];
-        for (NSDictionary *d in s.cpuOpp) {
-            [md appendFormat:@"  - domain `%@` idx `%@` khz `%@` ms `%@`\n",
-                             d[@"domain"], d[@"curLevelIdx"], d[@"levelsKhz"], d[@"residencyMs"]];
+        for (OPDCpuOppDomain *d in s.cpuOpp) {
+            [md appendFormat:@"  - domain `%u` idx `%u` khz `%@` ms `%@`\n",
+                             d.domain, d.curLevelIdx, d.levelsKhz, d.residencyMs];
         }
     }
     [md appendString:@"\n## 子系统状态\n\n| ID | 名称 | 状态 | SMMU | 摘要 |\n|---|---|---|---|---|\n"];
