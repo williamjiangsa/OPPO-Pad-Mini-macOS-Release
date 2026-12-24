@@ -65,8 +65,11 @@
 | **GPU hang 时故意泄漏 wired 内存** | `Opd2515AgxAccelerator.cpp:2133-2138`，注释 "leaked on purpose" | **未实现** | 计数器/恢复见 **T9/GPU-06**；无 Phase 1 修复 | P1（加计数器） |
 | **GPU 遥测 MEM / MK / MKb / MKc / ML 五行静默失效** | B 定位（`GPU-01-RCA.md` §9.3 **F**）：`nmb_device_memory_counts` / `nmb_device_memory_kinds` 无条件 `Err("runtime-v1 statistics schema is unavailable; …")`，经 `guard(false, …)` → 行被跳过；`MEM` / `MK` / `MKb` / `MKc` / `ML` 五行**永远不出现** | **未实现** | **E0/F，待修复——B 正在出补丁**（AdrenoMetal 落点）；与 #85 诊断互为前提 | P0 |
 | **pipe2 系统调用 ABI**（OPPO **#100**） | 钉扎 `UNIXNU@3af1880` 仍 `copyout` 且未填 `retval`（见 `COMMUNITY-INTEL.md`；**UniXNU #428 网页 404，非有效 issue**）；`os.pipe()`/`subprocess` EBADF | **未实现** | Phase 2 **DEV-01**；影响 Codex/Python/Homebrew | **P0** |
-| **SEP / P-256 / AKS 凭据**（OPPO **#97** / **#114**） | 改密 AKS `0xe00002c7`（#97）；管理员授权 `ODErrorCredentialsMethodNotSupported`（#114，`acm_fastsim=1`）；`board.toml` 无硬件 SEP | **未实现** | Phase 2 **SEC**（[SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md)）；**不得伪造** SE 能力 | **P0** |
-| **隐私与安全管理员密码验证**（OPPO **#114**） | `board.toml:208` `acm_fastsim=1` → OD 拒绝 ShadowHash（E1，B 定位） | **未实现** | SEC-02/SEC-03；与上一行同源，单独跟踪 UI 复现 | **P0** |
+| **本地密码修改**（OPPO **#97**） | 链 A：本地 pin 无 selector **84** → `kAksUnsupported = 0xe00002c7`（[SECURITY-BOUNDARY.md](./SECURITY-BOUNDARY.md) §4.1） | **未实现**（已定位到缺失选择器，根因未达 E2） | Phase 2 **SEC**；**V-A1**；**不得伪造** ownership | **P0** |
+| **管理员授权弹窗**（OPPO **#114**） | 链 B：`acm_fastsim=1` → OD 坚持 SEP 凭据 → `ODErrorCredentialsMethodNotSupported` (5100)（§4.2，**E1**） | **未实现**（有 E1 因果链 + 一步可测的 A/B） | **V-B1** / RUNBOOK `D1`；[SEC-03-PASSWD-RCA.md](./SEC-03-PASSWD-RCA.md) | **P0** |
+| **硬件 SEP / SecureToken / FileVault / Data Protection / Secure Boot** | §2.3 逐项（无 `sep` 节点、未加密 `SHNGDATA`、`F_SETPROTECTIONCLASS` 静默成功等） | **未实现，且不计划实现**（无硬件基础） | #73；**不得伪造** SE 能力 | — |
+| **P-256 / SEP 引用密钥**（`kSecAttrTokenIDSecureEnclave`） | §3.4：selector 43 **刻意**拒绝非对称 `kt != 0`；macOS 默认关闭 | **永久不支持**（文案不得写"暂未实现"） | 外部安全密钥；禁止 `aks-refkey` 冒充修复 | — |
+| **文件级保护等级上报诚实性** | `F_GETPROTECTIONCLASS` 返回 D；`F_SETPROTECTIONCLASS` 假装成功（`0026-*.patch`） | **需修文档**（行为不改，但必须披露） | [SECURITY-BOUNDARY.md](./SECURITY-BOUNDARY.md) §2.3 | P2 |
 | **`UNIXNU_COMMIT` 文档/脚本一致** | Phase 1 **T0.1** 对齐 | **主机测试通过** | 维持与 `setup_build.sh` 一致即可 | P0（一行修复） |
 
 ### 附：Phase 1 优化任务五档状态（对齐 `PHASE2-PLAN.md` 第零部分）

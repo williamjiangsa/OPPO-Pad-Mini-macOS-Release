@@ -91,6 +91,7 @@
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+void opd2515_periph_sleep_resume_hooks(void);
 
 // Opd2515Buttons.cpp — read-only SPMI v8 Observer wake-source sample.
 int opd2515_buttons_read_live_mask(uint32_t *outMask);
@@ -136,6 +137,7 @@ struct PlatState {
     PollState freezeSt;     // sampled by s2iPoll with IRQs masked
     uint64_t  lastS2iOut[6];
     int       lastS2iRc;
+    uint8_t   didFreeze;    // 1 after 0048 s2idle_enter() in this cycle
 
     // Last completed platform sleep.
     uint32_t  lastWake;
@@ -213,6 +215,7 @@ int enterPlatformSleepLocked() {
 
     const PollConfig cfg = gPs.cfg;
     gPs.inSleep = true;
+    gPs.didFreeze = 0u;
 
     // 1. Entry milestone + CPU-independent time reference.
     markStage(fx::kStageSuspendEnter);
@@ -270,8 +273,10 @@ int enterPlatformSleepLocked() {
     }
 
     // 4b. Park 7 CPUs + boot-CPU freeze (patch 0048). IAR1/EOIR1 live in the core.
+    gPs.didFreeze = 0u;
     if (st.phase != kPhaseDone) {
         gPs.freezeSt = st;
+        gPs.didFreeze = 1u;
         struct opd2515_s2idle_ops ops = {};
         ops.quiesce = s2iQuiesce;
         ops.poll    = s2iPoll;
@@ -489,6 +494,15 @@ extern "C" int opd2515_platform_sleep_enter(void) {
 // one-line hook in Opd2515Suspend.cpp). Safe to call unconditionally.
 extern "C" void opd2515_platform_sleep_resume_done(void) {
     markStage(fx::kStageResumeDone);
+    const uint8_t froze = gPs.didFreeze;
+    gPs.didFreeze = 0u;
+    if (froze) {
+        opd2515_periph_sleep_resume_hooks();
+    }
+}
+
+extern "C" uint32_t opd2515_platform_sleep_did_freeze(void) {
+    return gPs.didFreeze ? 1u : 0u;
 }
 
 extern "C" uint32_t opd2515_platform_sleep_ss3_enabled(void) {

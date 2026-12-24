@@ -4,6 +4,7 @@
 // Shared by the Wi-Fi driver, network bridge and host unit tests.
 #pragma once
 
+#include "Opd2515LinkQuality.h"
 #include "Opd2515Wifi.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -78,12 +79,145 @@ inline bool hasJoinBssid(const uint8_t *bssid) {
     return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
 }
 
+// UNII-2A/2C DFS: same window the channel table already marks radar (moved up so
+// join ranking can use it without a later forward declaration).
+inline bool isRadarChannelMhz(uint32_t mhz) {
+    return mhz >= 5260u && mhz <= 5720u;
+}
+
+} // namespace opd2515_a80211
+
+// 8e42b0e6 (OnePlus v0.14.1) join ranking + associated weak-signal refresh.
+// Board constants are named tunables; values match this tree's LinkQuality
+// (Apple HT206207 / IEEE MCS0), not a copy of SM8750 literals.
+namespace opd2515_wifi_roam {
+
+enum JoinRankMode : uint32_t {
+    kJoinRankLegacy = 0u, // rssi + 5 GHz bonus; locked by tests/wifi_host_test.cpp
+    kJoinRankV0141  = 1u, // CandidateRank: class → RSSI → radar tie-break
+};
+
+constexpr int32_t  kJoin5gBoostRssiDbm   = -72;
+constexpr int32_t  kJoin5gBoostDbm       = 25;
+constexpr uint32_t kJoin5gBoostFloorMhz  = 5000u;
+constexpr int32_t  kMinRssi5Dbm          = opd2515_lqm::kMcs0SensitivityDbm;   // -82
+constexpr int32_t  kRoamTriggerDbm       = opd2515_lqm::kMacRoamTriggerDbm;    // -75
+constexpr uint32_t kBand5FloorMhz        = 4900u;
+constexpr uint64_t kBgScanAfterOpenMs    = 10000ull;
+constexpr uint64_t kRoamScanIntervalMs   = 15000ull;
+
+enum StaClass : uint32_t {
+    kClass5     = 0u, // usable 5 GHz including DFS — radar competes on RSSI
+    kClass24    = 1u,
+    kClassWeak5 = 2u, // 5 GHz below minRssi5 yields to 2.4 GHz
+};
+
+struct JoinRankConfig {
+    int32_t  minRssi5Dbm;
+    uint32_t band5FloorMhz;
+    bool     prefer5;
+};
+
+constexpr JoinRankConfig kJoinRankV0141Cfg = { kMinRssi5Dbm, kBand5FloorMhz, true };
+
+inline uint32_t classOf(uint32_t freqMhz, int32_t rssiDbm, const JoinRankConfig &cfg) {
+    if (freqMhz < cfg.band5FloorMhz) return kClass24;
+    if (rssiDbm < cfg.minRssi5Dbm) return kClassWeak5;
+    return kClass5;
+}
+
+struct CandidateRank {
+    bool     compatible;
+    bool     preferred;
+    uint32_t band;
+    int32_t  rssi;
+    bool     radar;
+    uint64_t lastSeenMs;
+
+    bool before(const CandidateRank &o) const {
+        if (compatible != o.compatible) return compatible;
+        if (preferred != o.preferred) return preferred;
+        if (band != o.band) return band < o.band;
+        if (rssi != o.rssi) return rssi > o.rssi;
+        if (radar != o.radar) return !radar && o.radar;
+        return lastSeenMs > o.lastSeenMs;
+    }
+};
+
+inline CandidateRank rankOf(const Opd2515WifiBss &ap, bool compatible, bool preferred,
+                            const JoinRankConfig &cfg) {
+    const uint32_t cls = classOf(ap.freqMhz, ap.rssiDbm, cfg);
+    CandidateRank r;
+    r.compatible = compatible;
+    r.preferred  = preferred;
+    r.band       = cfg.prefer5 ? cls : kClass5;
+    r.rssi       = ap.rssiDbm;
+    r.radar      = cfg.prefer5 && opd2515_a80211::isRadarChannelMhz(ap.freqMhz);
+    r.lastSeenMs = ap.lastSeenMs;
+    return r;
+}
+
+enum RoamScanVerdict : uint32_t {
+    kRoamSkipNotUp     = 0u,
+    kRoamSkipHold      = 1u, // PWR-05 s2idle: never queue a roam scan
+    kRoamSkipYoung     = 2u, // 10 s after the association opened
+    kRoamSkipBusy      = 3u,
+    kRoamSkipRateLimit = 4u,
+    kRoamSkipNoEdge    = 5u,
+    kRoamScan          = 6u,
+    kRoamVerdictCount  = 7u,
+};
+
+inline uint32_t roamScanVerdict(bool associated, bool s2idleHold, bool scanBusy,
+                                uint64_t staUpAtMs, uint64_t lastRoamScanMs,
+                                uint64_t nowMs, bool weakEdge) {
+    if (!associated) return kRoamSkipNotUp;
+    if (s2idleHold) return kRoamSkipHold;
+    if (staUpAtMs == 0u || nowMs < staUpAtMs || (nowMs - staUpAtMs) < kBgScanAfterOpenMs) {
+        return kRoamSkipYoung;
+    }
+    if (scanBusy) return kRoamSkipBusy;
+    if (lastRoamScanMs != 0u && nowMs >= lastRoamScanMs &&
+        (nowMs - lastRoamScanMs) < kRoamScanIntervalMs) {
+        return kRoamSkipRateLimit;
+    }
+    if (!weakEdge) return kRoamSkipNoEdge;
+    return kRoamScan;
+}
+
+struct BeaconSignal {
+    int32_t dbm  = 0;
+    bool    weak = false;
+
+    void reset() { dbm = 0; weak = false; }
+    void disarm() { weak = false; }
+
+    bool update(int32_t sample, bool authorized) {
+        if (sample <= -128 || sample >= -1) return false;
+        dbm = sample;
+        if (!authorized) return false;
+        const bool wasWeak = weak;
+        weak = sample <= kRoamTriggerDbm;
+        return weak && !wasWeak;
+    }
+};
+
+} // namespace opd2515_wifi_roam
+
+namespace opd2515_a80211 {
+
 // A non-null target pins the BSSID, including when a directed scan is needed.
+// rankMode defaults to the pre-3C score so tests/wifi_host_test.cpp stays green;
+// the driver join path passes kJoinRankV0141.
 inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_t *ssid,
-                         uint8_t ssidLen, const uint8_t *target, uint64_t nowMs) {
+                         uint8_t ssidLen, const uint8_t *target, uint64_t nowMs,
+                         uint32_t rankMode = opd2515_wifi_roam::kJoinRankLegacy,
+                         opd2515_wifi_roam::JoinRankConfig cfg = opd2515_wifi_roam::kJoinRankV0141Cfg) {
     if (!aps || !ssid || !ssidLen || ssidLen > sizeof(aps[0].ssid)) return -1;
     int best = -1;
     int bestScore = 0;
+    opd2515_wifi_roam::CandidateRank bestRank = {};
+    const bool v0141 = (rankMode == opd2515_wifi_roam::kJoinRankV0141);
     for (uint32_t i = 0; i < count; ++i) {
         const auto &ap = aps[i];
         if (!bssIsFresh(nowMs, ap.lastSeenMs)) continue;
@@ -94,7 +228,19 @@ inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_
             continue;
         }
         if (!sameSsid) continue;
-        const int score = ap.rssiDbm + ((ap.freqMhz >= 5000u && ap.rssiDbm >= -72) ? 25 : 0);
+        if (v0141) {
+            const auto r = opd2515_wifi_roam::rankOf(ap, true, false, cfg);
+            if (best < 0 || r.before(bestRank)) {
+                best = static_cast<int>(i);
+                bestRank = r;
+            }
+            continue;
+        }
+        const int score = ap.rssiDbm +
+            ((ap.freqMhz >= opd2515_wifi_roam::kJoin5gBoostFloorMhz &&
+              ap.rssiDbm >= opd2515_wifi_roam::kJoin5gBoostRssiDbm)
+                 ? opd2515_wifi_roam::kJoin5gBoostDbm
+                 : 0);
         if (best < 0 || score > bestScore || (score == bestScore && ap.lastSeenMs > aps[best].lastSeenMs)) {
             best = static_cast<int>(i);
             bestScore = score;
@@ -311,10 +457,6 @@ inline void fillCardCaps(uint8_t caps[kCapsBytes]) {
     for (size_t i = 0; i < sizeof(bits); ++i) {
         caps[bits[i] / 8u] |= static_cast<uint8_t>(1u << (bits[i] % 8u));
     }
-}
-
-inline bool isRadarChannelMhz(uint32_t mhz) {
-    return mhz >= 5260u && mhz <= 5720u;
 }
 
 inline void fillChannel(WifiChannel &c, uint32_t mhz) {

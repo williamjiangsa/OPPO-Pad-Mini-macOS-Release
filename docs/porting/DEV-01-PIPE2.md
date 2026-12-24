@@ -19,7 +19,7 @@
 |------|------|
 | 核实 UniXNU 修复 `15ed6ae` 真实存在且确为 pipe2 retval 修复 | ✅ 已核实（diff 逐行核对，见 §2）|
 | 核实 `c968677` 归属 | ✅ 已核实：**本仓**提交，非 UniXNU；内容为 `UNIXNU_COMMIT 3af1880→15ed6ae`（1 行）|
-| 移植到钉扎点：本地建 `opd2515-pipe2` 并 cherry-pick | ✅ 完成，**0 冲突**（结果与 `15ed6ae` 逐字节一致，见 §3）|
+| 移植到钉扎点：直接使用上游 `15ed6ae`，冗余本地分支已删 | ✅ B 终检确认曾建本地分支与 `15ed6ae` 树哈希/父提交相同，已删除，见 §3 |
 | 本仓 Fail-before-Fix 回归用例 | ✅ `tests/test_pipe2_abi.py`：钉扎提升后 standalone **OK(skipped=1)**、带 clone **全 10 绿**（见 §4）|
 | 真机/内核端到端验证（`os.pipe()`/`subprocess`）| ⛔ **BLOCKED**（本 worktree 非构建机，无法编内核，见 §5）|
 | 本仓钉扎升级 `c968677` 合入 | ✅ 本轮**已本地提升至 `15ed6ae` 并提交**（对齐 `c968677`，**不推送**，见 §6）|
@@ -99,13 +99,15 @@ pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
 
 ---
 
-## 3. 移植记录（UniXNU 本地分支 `opd2515-pipe2`）
+## 3. 移植记录（直接使用上游 `15ed6ae`，冗余本地分支已删）
 
 ```bash
+# 曾用作等价性验证的临时本地分支；B 终检确认该分支是 `15ed6ae` 的冗余副本，收尾已删除。
 git -C "$UNIXNU_CLONE" checkout -b opd2515-pipe2 3af1880
 git -C "$UNIXNU_CLONE" cherry-pick 15ed6ae
 # -> [opd2515-pipe2 27084ee] fix(xnu): return pipe2 fds via retval ...  1 file changed, 8 insertions(+), 21 deletions(-)
 # cherry-pick exit = 0，**零冲突**
+git -C "$UNIXNU_CLONE" branch -D opd2515-pipe2
 ```
 - **冲突情况**：无。因 `15ed6ae` 的父提交正是 `3af1880`（钉扎点），cherry-pick 即复现其后继，必然干净。
 - **一致性校验**：
@@ -115,7 +117,7 @@ git -C "$UNIXNU_CLONE" cherry-pick 15ed6ae
   移植后 pipe2(...__unused int32_t *retval) 出现次数 : 0   （3af1880 为 1）
   移植后 return pipe_common(p, uap->flags, retval); : 存在
   ```
-- **仅本地分支，未 push**：`git ls-remote origin opd2515-pipe2` 返回空；本仓远端 `GuangYiDing/*` 分支未受影响。
+- **最终状态**：`opd2515-pipe2` 已删除；DEV-01 实际交付以 UniXNU `opd2515` 分支上的上游提交 `15ed6ae` 为准，本仓只把 `UNIXNU_COMMIT` 钉到 `15ed6ae`。
 - 说明：因修复本就在 fork 的 `opd2515` 分支上、且是本仓钉扎点的直接后继，本步骤产物等价于「把钉扎点从 `3af1880` 前进到 `15ed6ae`」，
   正是本仓侧 `c968677` 所做的动作。移植本身不需 UniXNU 新提交。
 
@@ -199,6 +201,7 @@ OPD2515_UNIXNU_DIR="$UNIXNU_CLONE" python3 tests/test_pipe2_abi.py  ->  Ran 10 t
 - UniXNU clone 的移植分支（仅本地，仓库外，不影响本仓）：
   ```bash
   git -C "$UNIXNU_CLONE" checkout opd2515
+  # opd2515-pipe2 已在 B 终检收尾删除；若历史现场仍残留该冗余副本，可执行：
   git -C "$UNIXNU_CLONE" branch -D opd2515-pipe2
   # 若整体作废： rm -rf "$UNIXNU_CLONE"
   ```
@@ -243,7 +246,7 @@ OPD2515_UNIXNU_DIR="$UNIXNU_CLONE" python3 tests/test_pipe2_abi.py  ->  Ran 10 t
 | 本仓钉扎（提升前→**提升后**）| `3af1880` → **`15ed6ae`** @ `scripts/setup_build.sh:20`（本轮已改并本地提交）|
 | UniXNU 修复提交 | `15ed6ae221d8c502668fc25792db6eaf0800bfe9`（`fix(xnu): return pipe2 fds via retval ...`）|
 | UniXNU 修复父 = 提升前钉扎点 | `3af18800f86683b054043c6ef3f87f511f7dd3d2` |
-| 本地移植提交（`opd2515-pipe2`，仓库外、未 push）| `27084ee`（cherry-pick 15ed6ae，0 冲突，补丁文本与 15ed6ae 逐字节一致）|
+| 本地移植提交（`opd2515-pipe2`，仓库外、未 push；已删除）| 曾为 `27084ee`（cherry-pick 15ed6ae，0 冲突，树/父与 `15ed6ae` 相同）；最终直接使用上游 `15ed6ae`，冗余本地分支已删 |
 | 对齐目标：本仓钉扎升级参考 | `c968677a16179d2cb885da6818a561291a8a96d9`（`origin/main`；本轮本地提交与其等价对齐）|
 | UniXNU `opd2515` 分支 tip | `15ed6ae`；UniXNU `origin/main` tip `e23dc72`（**不含修复**）|
 | 本轮改动文件 | `scripts/setup_build.sh`、`BASELINE.md`、`tests/test_pipe2_abi.py`、`docs/porting/DEV-01-PIPE2.md`（仅此四处）|

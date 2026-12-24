@@ -234,16 +234,18 @@ python3 scripts/pwr_ablation.py ufs_ah8 30
 
 ### SEC · #97 改密复现 + #114 `acm_fastsim` 单字符实验
 
-详见 [SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md) §4.3 **D1/D2**。
+与 [SECURITY-BOUNDARY.md](./SECURITY-BOUNDARY.md) **§五、附录 A** 互相引用（根因链见 §四；背景见 [SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md) / [SEC-03-PASSWD-RCA.md](./SEC-03-PASSWD-RCA.md)）。
 
-| ID | 操作 | 授权 | 证据 |
-|----|------|------|------|
-| **SEC-97** | 系统设置 → 用户与群组 → 更改密码（测试账号） | 业主知悉：**可能失败**（`AKS 0xe00002c7`） | `log show --predicate 'subsystem CONTAINS "opendirectory" OR subsystem CONTAINS "securityd"' --last 30m`；截图错误 |
-| **SEC-114** | 系统设置 → 隐私与安全 → 需管理员授权的「仍要打开」 | 同上 | 是否 `ODError 5100` / `CredentialsMethodNotSupported` |
-| **D1 实验** | 将 `board/opd2515/board.toml` 中 `acm_fastsim=1` → **`0`**（**单变量**），重编内核/重启 | **须业主书面授权**（改 boot 链） | 重复 SEC-114：5100 是否消失；同时盯 `coreauthd` 是否卡死 |
-| **只读 D2** | `sysadminctl -secureTokenStatus macos`；`diskutil apfs listCryptoUsers`；`ioreg -c AppleKeyStore -l \| head -40` | 无需改密 | 文本归档 |
+> **置顶**：**V-A2 / V-A3 零风险且无需真机，应最先执行**（宿主构建摸清升 pin 代价，见 SECURITY-BOUNDARY §5.1-1）；**V-B1 须业主书面授权**，建议走 OTA **`next` 槽**、`stable` 槽保持原配置（§5.1-2）。
 
-**判定**：复现失败记 **FAIL（症状确认）** 亦算阶段 2 输入；D1 未授权记 **BLOCKED**。  
+| ID | 操作 | 授权 | 证据 | ↔ SECURITY-BOUNDARY |
+|----|------|------|------|---------------------|
+| **SEC-97** | 系统设置 → 用户与群组 → 更改密码（测试账号） | 业主知悉：**可能失败**（`AKS 0xe00002c7`） | `log show --predicate 'subsystem CONTAINS "opendirectory" OR subsystem CONTAINS "securityd"' --last 30m`；截图错误 | **[V-A1](SECURITY-BOUNDARY.md#五待真机验证清单)**：确认失败选择器号是否为 **84** |
+| **SEC-114** | 系统设置 → 隐私与安全 → 需管理员授权的「仍要打开」 | 同上 | 是否 `ODError 5100` / `CredentialsMethodNotSupported` | 链 B（§4.2）；**V-B1** 前后对照 |
+| **D1 实验** | 将 `board/opd2515/board.toml` 中 `acm_fastsim=1` → **`0`**（**单变量**），重编内核/重启 | 🔴 **须业主书面授权**（改 boot 链）；**串口 + 回滚**必备 | 重复 SEC-114：5100 是否消失；同时盯 `coreauthd` 是否卡死 | **[V-B1](SECURITY-BOUNDARY.md#五待真机验证清单)**：`#114` 单字符实验 |
+| **只读 D2** | `sysadminctl -secureTokenStatus macos`；`diskutil apfs listCryptoUsers`；`ioreg -c AppleKeyStore -l \| head -40`；可扩 **`dscl . -passwd` / `sysadminctl -resetPasswordFor`**（改密前备份 OPDUnlock 金库） | 无需改 boot 链 | 文本归档 | **[V-A6](SECURITY-BOUNDARY.md#五待真机验证清单)**（绕过 SEP 凭据路径是否可用） |
+
+**判定**：复现失败记 **FAIL（症状确认）** 亦算阶段 2 输入；D1 未授权记 **BLOCKED**（§5.1-5）。  
 **禁止**：为通过测试而伪造 SEP/SecureToken。
 
 ---

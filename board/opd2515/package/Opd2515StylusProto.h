@@ -116,13 +116,43 @@ struct StylusFilter {
     int32_t  fy        = 0; // Q4 fixed-point
     int32_t  ftx       = 0; // Q4 tiltX
     int32_t  fty       = 0; // Q4 tiltY
+    uint64_t missStartMs = 0; // time-window lift; 0 = not in a miss run
 
     void reset() {
         active = false;
         missCount = 0;
+        missStartMs = 0;
         fx = fy = ftx = fty = 0;
     }
 };
+
+// GT9966 HBP is OLED-locked at 120 Hz (`gTargetPeriodUs = 8333` in TouchProbe).
+// Issue #99: 3 consecutive !inRange samples emit InRange=0 (stroke break).
+constexpr uint32_t kStylusFramePeriodUs     = 8333u;
+constexpr uint32_t kStylusLiftMissFrames    = 3u;
+constexpr uint32_t kStylusProximityTimeoutMs = 40u; // TouchProbe type=0x05 absence timeout
+constexpr uint32_t kStylusLiftHoldMsMax     = 200u;
+
+// 3 × 8333 µs = 24999 µs ≈ 25.0 ms. At 240 Hz (4167 µs) the same 3 frames would be ~12.5 ms.
+inline uint32_t stylusFrameLiftWindowUs(uint32_t missFrames = kStylusLiftMissFrames,
+                                        uint32_t periodUs = kStylusFramePeriodUs) {
+    return missFrames * periodUs;
+}
+
+struct StylusLiftCfg {
+    uint32_t holdMs;        // 0 = legacy frame count; 1..200 = time window
+    uint32_t missFrames;    // used when holdMs == 0; default 3
+    uint32_t ignoreInvalid; // 1 = 7cd482ef Ignore: !valid does not count as miss
+    uint64_t nowMs;
+};
+
+constexpr StylusLiftCfg kStylusLiftLegacyCfg = { 0u, kStylusLiftMissFrames, 0u, 0u };
+
+inline uint32_t parseStylusLiftMsWrite(int value) {
+    if (value == 0) return 0u;
+    if (value < 0 || static_cast<uint32_t>(value) > kStylusLiftHoldMsMax) return 0xffffffffu;
+    return static_cast<uint32_t>(value);
+}
 
 // Parse GT9966 HBP type=0x05 stylus frame header, verify checksum & trailing frame_index,
 // and locate exact sub-block pointers in strict TpdParseStylusData wire order.
@@ -347,12 +377,24 @@ static inline void decodeStylusSample(const ParsedFrame &pf, uint16_t blePressur
     }
 }
 
-// Adaptive integer EMA smoother + 3-frame lift hysteresis.
+// Adaptive integer EMA smoother + lift hysteresis.
+// holdMs==0: legacy N-frame miss (default 3 → 3×8333 µs ≈ 25.0 ms @ 120 Hz).
+// holdMs>0: time window (recommended 40 ms = TouchProbe proximity timeout).
 // Returns true if a HID report should be emitted.
-static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw, StylusSample &out) {
+static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw, StylusSample &out,
+                                      const StylusLiftCfg &cfg) {
     if (!raw.inRange) {
+        if (cfg.ignoreInvalid != 0u && !raw.valid) return false;
         if (!st.active) return false;
-        if (++st.missCount < 3u) return false;
+        bool due = false;
+        if (cfg.holdMs > 0u) {
+            if (st.missStartMs == 0u) st.missStartMs = (cfg.nowMs != 0u) ? cfg.nowMs : 1u;
+            if (cfg.nowMs >= st.missStartMs && (cfg.nowMs - st.missStartMs) >= cfg.holdMs) due = true;
+        } else {
+            const uint32_t need = (cfg.missFrames > 0u) ? cfg.missFrames : kStylusLiftMissFrames;
+            if (++st.missCount >= need) due = true;
+        }
+        if (!due) return false;
         int32_t lx = (st.fx + 8) / 16;
         int32_t ly = (st.fy + 8) / 16;
         if (lx < 0) lx = 0; else if (lx > kStylusMaxX) lx = kStylusMaxX;
@@ -369,6 +411,7 @@ static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw,
     }
 
     st.missCount = 0;
+    st.missStartMs = 0;
     const int32_t rx = static_cast<int32_t>(raw.x) * 16;
     const int32_t ry = static_cast<int32_t>(raw.y) * 16;
     const int32_t rtx = static_cast<int32_t>(raw.tiltX) * 16;
@@ -404,6 +447,10 @@ static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw,
     out.tiltX = clampTilt((st.ftx >= 0 ? (st.ftx + 8) : (st.ftx - 8)) / 16);
     out.tiltY = clampTilt((st.fty >= 0 ? (st.fty + 8) : (st.fty - 8)) / 16);
     return true;
+}
+
+static inline bool filterStylusSample(StylusFilter &st, const StylusSample &raw, StylusSample &out) {
+    return filterStylusSample(st, raw, out, kStylusLiftLegacyCfg);
 }
 
 static inline void encodeStylusReport(const StylusSample &s, uint8_t out[kStylusReportLen]) {
@@ -483,5 +530,16 @@ static inline void encodeStylusReport(const StylusSample &s, uint8_t out[kStylus
     0xc0                    /* End Collection (Application) */
 
 } // namespace opd2515_stylus
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint32_t opd2515_stylus_lift_ms(void);
+int      opd2515_stylus_lift_set_ms(uint32_t ms); // 0 = 3-frame legacy; 1..200 = hold ms
+uint32_t opd2515_stylus_ignore_invalid(void);
+int      opd2515_stylus_ignore_invalid_set(uint32_t on);
+#ifdef __cplusplus
+}
+#endif
 
 #endif // OPD2515_STYLUS_PROTO_H

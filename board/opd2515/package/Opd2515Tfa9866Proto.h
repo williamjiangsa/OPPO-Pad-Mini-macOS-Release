@@ -65,4 +65,36 @@ static inline bool tdmConfigForAddr(uint8_t i2cAddr, Tfa9866TdmConfig *out) {
     return true;
 }
 
+// PWR-05 / #103: s2idle resume must restore the same TDM map as runTfaInit()
+// (0x34→0x0210, 0x35→0x0211) then unmute. Soft-reset leaves PWDN=1 (muted).
+constexpr uint16_t kCtl0Unmute9866 = 0xf268u; // PWDN=0, AMPE=1 (Boot #60)
+constexpr uint16_t kHMuteBit       = 0x0002u;
+constexpr uint8_t  kRegManSconf    = 0x01u;
+constexpr uint8_t  kRegHMute       = 0x58u;
+
+struct Tfa9866ResumePlan {
+    uint8_t  doInit;     // 1 = re-run tdmConfigForAddr + soft reset (PWDN)
+    uint8_t  doUnmute;   // 1 = CTL0 unmute + H_MUTE=0 after init
+    uint16_t leftReg22;
+    uint16_t rightReg22;
+};
+
+inline bool
+tfaResumePlan(Tfa9866ResumePlan *out, uint8_t didFreeze, uint8_t s6SleepOn)
+{
+    if (!out) return false;
+    *out = {};
+    if (!didFreeze || !s6SleepOn) return true; // default: no hook
+    Tfa9866TdmConfig left{};
+    Tfa9866TdmConfig right{};
+    if (!tdmConfigForAddr(kLeftAddr, &left) || !tdmConfigForAddr(kRightAddr, &right)) {
+        return false;
+    }
+    out->doInit = 1u;
+    out->doUnmute = 1u;
+    out->leftReg22 = left.reg22;
+    out->rightReg22 = right.reg22;
+    return left.reg22 == 0x0210u && right.reg22 == 0x0211u && left.reg22 != right.reg22;
+}
+
 } // namespace opd2515_tfa9866

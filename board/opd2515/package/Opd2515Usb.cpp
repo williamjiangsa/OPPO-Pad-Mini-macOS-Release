@@ -96,6 +96,11 @@ struct UsbState {
     uint32_t          otgIdleTimeoutSec;
     uint64_t          otgIdleStartMs;
     HostGate          gate;
+    uint32_t          roleResumeEnabled;
+    uint32_t          usbconReady;
+    uint32_t          roleLeaveN;
+    uint32_t          roleSkipS2idleN;
+    uint32_t          roleReenterN;
 
     // A3.4 OTG 5V VBUS boost state (default OFF; zero boot-time writes)
     bool              vbusEnabled;
@@ -807,6 +812,9 @@ void dumpStatus() {
                          vben ? 1u : 0u, __atomic_load_n(&gUsb.vbusOn, __ATOMIC_ACQUIRE),
                          static_cast<unsigned>(sm.state), sm.version, sm.bufBytes, sm.cci,
                          rx, ntf, tx, te, sm.errors, sm.generation, sm.changes);
+    sm8845_usbcon_printf("[usb] role-resume: en=%u usbconReady=%u leave=%u skipS2idle=%u reenter=%u lastLeave=%u\r\n",
+                         gUsb.roleResumeEnabled, gUsb.usbconReady, gUsb.roleLeaveN,
+                         gUsb.roleSkipS2idleN, gUsb.roleReenterN, gUsb.gate.lastLeave);
     if (sm.statusValid) {
         sm8845_usbcon_printf("[usb] conn:   present=%u partner=%s src=%u opmode=%u usb=%u alt=%u rdo=0x%08x ownBus=%u cap(ports=%u pd=0x%04x tc=0x%04x)\r\n",
                              sm.conn.connected ? 1u : 0u, partnerName(sm.conn.partnerType),
@@ -1015,6 +1023,14 @@ void onOtg(thread_call_param_t, thread_call_param_t) {
     const int act = idleExpired ? 0 :
                     hostGateStep(&gUsb.gate, open, gUsb.ucsi.conn.connected,
                                  gUsb.ucsi.generation, inHost, now, 1000u);
+    if (act < 0) {
+        const uint32_t kind = hostLeaveKind(gUsb.ucsi.conn.connected, true);
+        hostGateApplyLeave(&gUsb.gate, gUsb.ucsi.generation, kind, gUsb.roleResumeEnabled);
+        gUsb.roleLeaveN++;
+    }
+    const bool mayEnter = hostRoleMayEnter(gUsb.roleResumeEnabled, gUsb.usbconReady);
+    const bool byOtg    = gUsb.hostByOtg;
+    const uint32_t leaveKind = gUsb.gate.lastLeave;
     const bool keepPolling = otgOn || inHost || open || (act > 0);
     IOLockUnlock(gUsb.lock);
 
@@ -1023,8 +1039,16 @@ void onOtg(thread_call_param_t, thread_call_param_t) {
         (void)setOtgModeInternal(kUsbOtgModeOff, "idle-timeout");
         return;
     }
-    if (act > 0) (void)enterHostInternal(0u, useSs, true);
-    else if (act < 0 && gUsb.hostByOtg) leaveHostInternal("cable");
+    if (act > 0) {
+        if (!mayEnter) {
+            gUsb.roleSkipS2idleN++;
+        } else {
+            if (leaveKind == kHostLeaveRole) gUsb.roleReenterN++;
+            (void)enterHostInternal(0u, useSs, true);
+        }
+    } else if (act < 0 && byOtg) {
+        leaveHostInternal((leaveKind == kHostLeaveRole) ? "role" : "cable");
+    }
     if (keepPolling) armCallMs(gUsb.otgCall, 250u);
 }
 
@@ -1470,6 +1494,13 @@ int cmdUsb(const char *line) {
     else if (strcmp(arg, "otg sink off") == 0)   { gUsb.otgAllowSink = false; sm8845_usbcon_printf("[usb] otg: sink=0\r\n"); }
     else if (strcmp(arg, "autodock on") == 0)    { gUsb.autoDockEnabled = true;  armCallMs(gUsb.otgCall, 100u); sm8845_usbcon_printf("[usb] autodock: ON\r\n"); }
     else if (strcmp(arg, "autodock off") == 0)   { gUsb.autoDockEnabled = false; sm8845_usbcon_printf("[usb] autodock: OFF\r\n"); }
+    else if (strcmp(arg, "role-resume on") == 0) {
+        gUsb.roleResumeEnabled = 1u;
+        sm8845_usbcon_printf("[usb] role-resume: ON (8e85e37b; default)\r\n");
+    } else if (strcmp(arg, "role-resume off") == 0) {
+        gUsb.roleResumeEnabled = 0u;
+        sm8845_usbcon_printf("[usb] role-resume: OFF (escape: bar role-leave, no wake re-eval)\r\n");
+    }
     else if (strcmp(arg, "otg ss on") == 0)      { gUsb.otgEnableSs = true;   sm8845_usbcon_printf("[usb] otg: ss=1\r\n"); }
     else if (strcmp(arg, "otg ss off") == 0)     { gUsb.otgEnableSs = false;  sm8845_usbcon_printf("[usb] otg: ss=0\r\n"); }
     else if (strcmp(arg, "vbus") == 0 || strcmp(arg, "vbus status") == 0 || strcmp(arg, "otg vbus status") == 0) {
@@ -1520,7 +1551,7 @@ int cmdUsb(const char *line) {
         gUsb.vbusLimitSec = sec;
         sm8845_usbcon_printf("[usb] vbus: limit=%us (0=unlimited, or %u..%u)\r\n", sec, kOtgVbusMinLimitS, kOtgVbusMaxLimitS);
     } else {
-        sm8845_usbcon_printf("[usb] usage: usb <status|regs|smmu|rptr|phy|ucsi|ucsi init|altmode|altmode en|all|host enter [sec] [ss]|host leave|host status|otg on|off|otg user off|usb2|usb3|otg idle S|otg sink on|off|otg ss on|off|vbus [status|on|off|sw on|off|ma N|limit S]>\r\n");
+        sm8845_usbcon_printf("[usb] usage: usb <status|regs|smmu|rptr|phy|ucsi|ucsi init|altmode|altmode en|all|host enter [sec] [ss]|host leave|host status|otg on|off|otg user off|usb2|usb3|otg idle S|otg sink on|off|otg ss on|off|autodock on|off|role-resume on|off|vbus [status|on|off|sw on|off|ma N|limit S]>\r\n");
     }
     return 1;
 }
@@ -1532,6 +1563,8 @@ extern "C" void opd2515_usb_init(void) {
     gUsb.inited            = true;
     gUsb.rptrApid          = -1;
     gUsb.autoDockEnabled   = true;
+    gUsb.roleResumeEnabled = kHostRoleResumeDefaultOn;
+    gUsb.usbconReady       = 1u;
     gUsb.otgAllowSink      = true;
     gUsb.otgIdleTimeoutSec = kOtgIdleTimeoutDefaultS;
     gUsb.vbusMa            = kOtgVbusDefaultMa;
@@ -1701,6 +1734,23 @@ extern "C" int opd2515_usb_set_vbus_ma(uint32_t ma) {
     IOLockUnlock(gUsb.lock);
     sm8845_usbcon_printf("[usb] vbus: ma=%u (sysctl)\r\n", clamped);
     return 0;
+}
+
+extern "C" uint32_t opd2515_usb_role_resume_enabled(void) {
+    return gUsb.roleResumeEnabled;
+}
+
+extern "C" int opd2515_usb_role_resume_set_enabled(uint32_t on) {
+    if (on > 1u) return -1;
+    gUsb.roleResumeEnabled = on;
+    return 0;
+}
+
+extern "C" void opd2515_usb_on_usbcon_s2idle(int on) {
+    gUsb.usbconReady = hostRoleUsbconReadyFromS2idle(on);
+    if (on == 0 && gUsb.roleResumeEnabled != 0u && gUsb.otgCall) {
+        armCallMs(gUsb.otgCall, 100u);
+    }
 }
 
 extern "C" __attribute__((noinline)) void opd2515_usb_format_status(char *buf, uint32_t bufSize) {
