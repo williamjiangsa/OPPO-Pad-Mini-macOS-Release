@@ -17,6 +17,8 @@
 
 ## 处置
 
-- 零命中文件（4 个）：`docs/orchestration/POWER_TUNING.md`、`docs/orchestration/assertion-cleanup-48.md`、`docs/orchestration/power-survey.md`、`BASELINE.md` —— 已 `git add` 并本地提交（提交信息「S0-4: 入库已审查文档」），连同本报告一并入库；未推送远程。
+- 零命中文件（4 个）：
+  - `docs/orchestration/POWER_TUNING.md`、`docs/orchestration/assertion-cleanup-48.md`、`docs/orchestration/power-survey.md` —— 本已受 git 追踪且无变更，无需新动作（已处于入库状态）。
+  - `BASELINE.md` 与本报告 —— 已 `git add` 并本地提交（提交信息「S0-4: 入库已审查文档」）；未推送远程。
 - 有命中文件（0 个）：无。
 - 文件不存在（2 个）：`docs/porting/PHASE2-PLAN.md`、`docs/porting/FEATURE-GAP-MATRIX.md`（扫描时 `docs/porting/` 目录尚不存在，未做查找，仅报告不存在）。
