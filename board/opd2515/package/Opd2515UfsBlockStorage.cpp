@@ -37,6 +37,8 @@ extern "C" {
 int sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_block_size);
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
 uint32_t sm8845_ufs_get_inflight(void);
+void sm8845_ufs_set_gated(int on);
+uint32_t sm8845_ufs_get_gate_waiters(void);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int sm8845_ufs_esp_rw_active(void);
@@ -174,7 +176,8 @@ int ufsPowerPrepare(void *) {
     if (!gUfsSusLock) return 0;
     IOLockLock(gUfsSusLock);
     const uint32_t inf = ufsLiveInflight();
-    const int rc = opd2515_ufs_sus::prepare(gUfsSus, inf, gUfsSus.parked);
+    const uint32_t parked = gUfsSus.parked + sm8845_ufs_get_gate_waiters();
+    const int rc = opd2515_ufs_sus::prepare(gUfsSus, inf, parked);
     IOLockUnlock(gUfsSusLock);
     return rc;
 }
@@ -183,11 +186,18 @@ int ufsPowerOff(void *) {
     // Off order prio 50: UFS quiesces BEFORE interconnect (80) drops MC0/SH0.
     // This function must not issue any UFS READ/WRITE — that would re-enter
     // run_cmd_slot → ufsPreReadDdrBoost() and fight the sleep DDR floor.
+    // Kernel gate FIRST so RootWindows/VFS (sm8845_ufs_read_blocks) cannot sneak
+    // a command in during drain; IOKit overlay is extra (does not submit).
     if (!gUfsSusLock) return -1;
+    sm8845_ufs_set_gated(1);
     IOLockLock(gUfsSusLock);
+    opd2515_ufs_sus::setHwGated(gUfsSus, 1);
     const int started = opd2515_ufs_sus::beginOff(gUfsSus);
     IOLockUnlock(gUfsSusLock);
-    if (started < 0) return started;
+    if (started < 0) {
+        sm8845_ufs_set_gated(0);
+        return started;
+    }
 
     for (;;) {
         IOLockLock(gUfsSusLock);
@@ -231,6 +241,7 @@ int ufsPowerOn(void *) {
     opd2515_ufs_sus::finishOn(gUfsSus);
     IOLockWakeup(gUfsSusLock, &gUfsSusEvt, false);
     IOLockUnlock(gUfsSusLock);
+    sm8845_ufs_set_gated(0); // LAST: VFS/RootWindows may enter run_cmd_slot again
     sm8845_usbcon_printf("[ufs] s2idle ON (hibern8_was=%u, parked released)\r\n", wasH8);
     return 0;
 }

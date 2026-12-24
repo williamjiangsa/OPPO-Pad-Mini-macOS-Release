@@ -13,6 +13,7 @@
 //   pm suspend status      — alias
 #include "Opd2515Suspend.h"
 #include "Opd2515SuspendProto.h"
+#include "Opd2515NetProto.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -28,6 +29,8 @@
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+void sm8845_usbcon_set_s2idle(int on);
+uint32_t sm8845_usbcon_s2idle_busy(void);
 }
 
 using namespace opd2515_suspend;
@@ -62,6 +65,49 @@ static volatile int      gLastGoRc     = 0;
 static volatile uint32_t gSleepGoN     = 0u;
 static volatile uint32_t gSleepWakeN   = 0u;
 static volatile uint32_t gFakeWarnN    = 0u;
+
+// USB console s2idle adapter (cross-layer: 0046 exports).
+static opd2515_net_sus::Machine gConSus;
+static uint32_t gConReg = 0u;
+
+int conPrepare(void *) {
+    if (sm8845_usbcon_s2idle_busy()) return -1;
+    return opd2515_net_sus::prepare(gConSus);
+}
+
+int conOff(void *) {
+    const int started = opd2515_net_sus::beginOff(gConSus);
+    if (started < 0) return started;
+    sm8845_usbcon_set_s2idle(1);
+    (void)opd2515_net_sus::drainTick(gConSus, 0u, 0u);
+    (void)opd2515_net_sus::markGated(gConSus);
+    sm8845_usbcon_printf("[usbcon] s2idle OFF (poll %s)\r\n",
+                         gConSus.conKeepPoll ? "250ms debug" : "paused");
+    return 0;
+}
+
+int conOn(void *) {
+    const int need = opd2515_net_sus::beginOn(gConSus);
+    if (need == 0) return 0;
+    sm8845_usbcon_set_s2idle(0);
+    opd2515_net_sus::finishOn(gConSus);
+    sm8845_usbcon_printf("[usbcon] s2idle ON (4ms poll restored)\r\n");
+    return 0;
+}
+
+void registerConsoleContract() {
+    if (__atomic_exchange_n(&gConReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    opd2515_net_sus::init(gConSus, opd2515_net_sus::kUsbCon);
+    uint32_t keep = 0u;
+    (void)PE_parse_boot_argn("opd-con-sleep", &keep, sizeof(keep));
+    gConSus.conKeepPoll = keep ? 1u : 0u;
+    static const Opd2515PowerDriver kDrv = {
+        "usbcon", kOpdPrioNet, 1u, conPrepare, conOff, conOn, nullptr
+    };
+    const int rc = opd2515_power_register(&kDrv);
+    sm8845_usbcon_printf("[usbcon] power contract register rc=%d (prio=%u opd-con-sleep=%u)\r\n",
+                         rc, kOpdPrioNet, gConSus.conKeepPoll);
+}
 
 uint64_t kernelNowMs(void *) {
     uint64_t abs = mach_absolute_time();
@@ -285,6 +331,7 @@ extern "C" void opd2515_suspend_init(void) {
         gInited = true;
         sm8845_usbcon_printf("[pm] suspend init opd-sleep-en=%u platform_live=0 (lazy registry live)\r\n",
                              __atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE));
+        registerConsoleContract();
     }
     if (!gWork) gWork = thread_call_allocate(onWork, nullptr);
     if (gWork) {

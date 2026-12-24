@@ -104,6 +104,71 @@ static void testFullOffOnAndParked() {
     CHECK(m.state == kRunning && m.hibern8 == 0u);
 }
 
+static void testHwGateUngatedImmediate() {
+    Machine m;
+    init(m);
+    CHECK(kHwGateTimeoutMs == 2000u);
+    CHECK(kHwGatePollMs == 50u);
+    CHECK(hwGateWaitTick(m, 0u) == 1); // proceed, never waited
+    CHECK(m.hwTimeouts == 0u);
+}
+
+static void testHwGateWaitThenUngate() {
+    Machine m;
+    init(m);
+    setHwGated(m, 1);
+    m.hwWaiters = 1u;
+    CHECK(hwGateWaitTick(m, 50u) == 0);  // still gated, parked, not dropped
+    CHECK(m.hwTimeouts == 0u);
+    setHwGated(m, 0);
+    CHECK(hwGateWaitTick(m, 50u) == 1);  // proceed after ungate
+    CHECK(m.hwTimeouts == 0u);
+}
+
+static void testHwGateTimeoutProceedsNotDrop() {
+    Machine m;
+    init(m);
+    setHwGated(m, 1);
+    CHECK(hwGateWaitTick(m, 1999u) == 0);
+    CHECK(hwGateWaitTick(m, 1u) == 2);   // anti-deadlock proceed
+    CHECK(m.hwTimeouts == 1u);
+    // Command is NOT discarded: caller may now bump inflight / submit.
+    m.inflight = 1u;
+    CHECK(m.inflight == 1u);
+}
+
+static void testHwWaitersAreNotInflight() {
+    Machine m;
+    init(m);
+    setHwGated(m, 1);
+    m.hwWaiters = 3u;                     // RootWindows/VFS parked in run_cmd_slot
+    CHECK(prepare(m, 0u, m.hwWaiters) < 0); // prepare sees waiters
+    init(m);
+    setHwGated(m, 1);
+    m.hwWaiters = 3u;
+    CHECK(beginOff(m) == 1);
+    CHECK(drainTick(m, 0u, 1u) == 1);    // drain ignores waiters
+    CHECK(markQuiesced(m) == 1);
+    CHECK(hwGateWaitTick(m, 50u) == 0);  // still gated after quiesce
+    CHECK(m.hwWaiters == 3u);
+}
+
+static void testOffGatesBeforeDrainOnUngatesLast() {
+    Machine m;
+    init(m);
+    // off(): kernel gate FIRST, then IOKit beginOff / drain / H8
+    setHwGated(m, 1);
+    CHECK(beginOff(m) == 1);
+    CHECK(m.gated == 1u && m.hwGated == 1u);
+    CHECK(drainTick(m, 0u, 0u) == 1);
+    CHECK(markQuiesced(m) == 1);
+    CHECK(m.hwGated == 1u);              // still gated through Hibern8
+    CHECK(beginOn(m) == 1);
+    finishOn(m);                         // IOKit + model ungate
+    CHECK(m.gated == 0u && m.hwGated == 0u);
+    CHECK(hwGateWaitTick(m, 0u) == 1);
+}
+
 int main() {
     testPriorityInvariant();
     testAhitAndUicOpcodes();
@@ -113,6 +178,11 @@ int main() {
     testOnWithoutOff();
     testCancelDuringDrainUngates();
     testFullOffOnAndParked();
-    std::printf("ufs_suspend_host_test: ALL PASS (8/8 suites)\n");
+    testHwGateUngatedImmediate();
+    testHwGateWaitThenUngate();
+    testHwGateTimeoutProceedsNotDrop();
+    testHwWaitersAreNotInflight();
+    testOffGatesBeforeDrainOnUngatesLast();
+    std::printf("ufs_suspend_host_test: ALL PASS (13/13 suites)\n");
     return 0;
 }

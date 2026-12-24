@@ -28,6 +28,7 @@ extern "C" {
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiAwdlCore.h"
 #include "Opd2515AwdlProto.h"
+#include "Opd2515Suspend.h"
 
 #define OPD_AWDL_SIOCSA80211 0x802869c8UL
 #define OPD_AWDL_SIOCGA80211 0xc02869c9UL
@@ -500,13 +501,48 @@ int awdlKernelRequest(unsigned long cmd, void *rq, void *data, uint32_t length) 
 IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return kIOReturnSuccess;
     if (message == kIOMessageSystemWillSleep) {
+        // Sync <50 ms for macOS WillSleep ack. Sequencer off() is async
+        // (thread_call) and races this path — both call the idempotent wrapper.
         opd2515_wifi_awdl_sleep_quiesce();
     } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
         IOLockLock(gAwdlLock);
-        sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
+        if (gAwdlState->sleeping) {
+            sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
+        }
         IOLockUnlock(gAwdlLock);
     }
     return kIOReturnSuccess;
+}
+
+int awdlPowerPrepare(void *) {
+    return 0; // handle_sleep is <1 ms and serialized on gAwdlLock
+}
+
+int awdlPowerOff(void *) {
+    if (!gAwdlStarted) return 0;
+    opd2515_wifi_awdl_sleep_quiesce(); // nop if IOPM already set sleeping
+    return 0;
+}
+
+int awdlPowerOn(void *) {
+    if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return 0;
+    IOLockLock(gAwdlLock);
+    if (gAwdlState->sleeping) {
+        sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
+    }
+    IOLockUnlock(gAwdlLock);
+    return 0;
+}
+
+void awdlRegisterPowerContract() {
+    static uint32_t once = 0u;
+    if (__atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    static const Opd2515PowerDriver kDrv = {
+        "awdl", kOpdPrioNet, 1u, awdlPowerPrepare, awdlPowerOff, awdlPowerOn, nullptr
+    };
+    const int rc = opd2515_power_register(&kDrv);
+    sm8845_usbcon_printf("[awdl-k] power contract register rc=%d (prio=%u; IOPM dual-track, off/on idempotent)\r\n",
+                         rc, kOpdPrioNet);
 }
 
 }  // namespace
@@ -514,6 +550,10 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
 extern "C" void opd2515_wifi_awdl_sleep_quiesce(void) {
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
     IOLockLock(gAwdlLock);
+    if (gAwdlState->sleeping) {
+        IOLockUnlock(gAwdlLock);
+        return; // IOPM vs contract: first caller wins, second nops
+    }
     sheng_awdl_handle_sleep(gAwdlState, &kAwdlOps);
     IOLockUnlock(gAwdlLock);
     if (gAwdlNodeLock && gAwdlNodes) {
@@ -604,6 +644,7 @@ extern "C" void opd2515_wifi_awdl_start(const uint8_t primary_mac[6]) {
         return;
     }
     gAwdlStarted = true;
+    awdlRegisterPowerContract();
     if (IOService::getPMRootDomain()) {
         (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
     }

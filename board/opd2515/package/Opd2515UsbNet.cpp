@@ -30,6 +30,9 @@
 #include <IOKit/network/IOOutputQueue.h>
 #pragma clang diagnostic pop
 
+#include "Opd2515NetProto.h"
+#include "Opd2515Suspend.h"
+
 static_assert(sizeof(IOEthernetController) == OPD2515_ETHERNET_CONTROLLER_SIZE,
               "IOEthernetController size must match 26C5035r collection");
 
@@ -80,20 +83,62 @@ class Opd2515UsbNet : public IOEthernetController {
     uint16_t               fLastRxEth = 0;
     uint32_t               fLastRxLen = 0;
     volatile uint64_t      fLastActivityAbs = 0;  // mach_absolute_time() of last TX/RX
+    IOLock                *fSusLock   = nullptr;
+    int                    fSusEvt    = 0;
+    opd2515_net_sus::Machine fSus{};
+    volatile uint32_t      fTxInflight = 0;
+    volatile uint32_t      fRxInflight = 0;
+    uint32_t               fPowerReg  = 0;
 
     static void rxWorkerEntry(void *arg, wait_result_t) {
         static_cast<Opd2515UsbNet *>(arg)->rxLoop();
         thread_terminate(current_thread());
     }
 
+    // Idle wait abortable by s2idle off()/on() (IOSleep cannot be woken).
+    void waitMs(uint32_t ms) {
+        if (!fSusLock || ms == 0u) {
+            if (ms) IOSleep(ms);
+            return;
+        }
+        IOLockLock(fSusLock);
+        if (fSus.gated || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(fSusLock);
+            return;
+        }
+        uint64_t abs = 0;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000ULL, &abs);
+        IOLockSleepDeadline(fSusLock, &fSusEvt, mach_absolute_time() + abs, THREAD_UNINT);
+        IOLockUnlock(fSusLock);
+    }
+
+    void parkWhileGated() {
+        if (!fSusLock) return;
+        IOLockLock(fSusLock);
+        while (fSus.gated && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            IOLockSleep(fSusLock, &fSusEvt, THREAD_UNINT);
+        }
+        IOLockUnlock(fSusLock);
+    }
+
     void rxLoop() {
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+            if (fSusLock) {
+                IOLockLock(fSusLock);
+                const int gated = fSus.gated;
+                IOLockUnlock(fSusLock);
+                if (gated) {
+                    parkWhileGated();
+                    continue;
+                }
+            }
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
                 const bool lpm = opd2515_lpm_is_sleeping() != 0;
                 const bool paced = opd2515_buttons_is_sleep_paced() != 0;
-                IOSleep((lpm || paced) ? 250u : 20u);
+                waitMs((lpm || paced) ? 250u : 20u);
                 continue;
             }
+            __atomic_fetch_add(&fRxInflight, 1u, __ATOMIC_SEQ_CST);
             uint32_t batch = 0;
             while (batch < 16u) {
                 uint32_t len = sm8845_usbnet_rx(fRxBuf, kUsbNetFrameCap);
@@ -111,9 +156,10 @@ class Opd2515UsbNet : public IOEthernetController {
                 fRxDelivered++;
                 batch++;
             }
+            __atomic_fetch_sub(&fRxInflight, 1u, __ATOMIC_SEQ_CST);
             if (batch > 0) {
                 __atomic_store_n(&fLastActivityAbs, mach_absolute_time(), __ATOMIC_RELAXED);
-                IOSleep(1u);
+                waitMs(1u);
                 continue;
             }
             uint32_t ms;
@@ -131,8 +177,84 @@ class Opd2515UsbNet : public IOEthernetController {
             } else {
                 ms = 4u;
             }
-            IOSleep(ms);
+            waitMs(ms);
         }
+    }
+
+    int powerPrepare() {
+        if (!fSusLock) return 0;
+        IOLockLock(fSusLock);
+        fSus.inflightTx = __atomic_load_n(&fTxInflight, __ATOMIC_SEQ_CST);
+        fSus.inflightRx = __atomic_load_n(&fRxInflight, __ATOMIC_SEQ_CST);
+        const int rc = opd2515_net_sus::prepare(fSus);
+        IOLockUnlock(fSusLock);
+        return rc;
+    }
+
+    int powerOff() {
+        // prio 40: stop en1 poll BEFORE UFS (50) quiesce. Do not tear CDC-ECM
+        // endpoints — enumeration stays so on() just resumes the rx thread.
+        if (!fSusLock) return -1;
+        IOLockLock(fSusLock);
+        const int started = opd2515_net_sus::beginOff(fSus);
+        IOLockUnlock(fSusLock);
+        if (started < 0) return started;
+        IOLockWakeup(fSusLock, &fSusEvt, false);
+        for (;;) {
+            const uint32_t inf = __atomic_load_n(&fTxInflight, __ATOMIC_SEQ_CST) |
+                                 __atomic_load_n(&fRxInflight, __ATOMIC_SEQ_CST);
+            IOLockLock(fSusLock);
+            const int d = opd2515_net_sus::drainTick(fSus, inf, 1u);
+            IOLockUnlock(fSusLock);
+            if (d == 1) break;
+            if (d < 0) {
+                sm8845_usbcon_printf("[usbnet] s2idle OFF drain timeout inf=%u — cancel\r\n", inf);
+                return -1;
+            }
+            IOSleep(1);
+        }
+        IOLockLock(fSusLock);
+        const int g = opd2515_net_sus::markGated(fSus);
+        IOLockUnlock(fSusLock);
+        sm8845_usbcon_printf("[usbnet] s2idle OFF gated=%d (rx parked, endpoints up)\r\n", g);
+        return (g < 0) ? -1 : 0;
+    }
+
+    int powerOn() {
+        if (!fSusLock) return 0;
+        IOLockLock(fSusLock);
+        const int need = opd2515_net_sus::beginOn(fSus);
+        if (need == 0) {
+            IOLockUnlock(fSusLock);
+            return 0;
+        }
+        opd2515_net_sus::finishOn(fSus);
+        IOLockWakeup(fSusLock, &fSusEvt, false);
+        IOLockUnlock(fSusLock);
+        sm8845_usbcon_printf("[usbnet] s2idle ON (rx poll restored)\r\n");
+        return 0;
+    }
+
+    static int powerPrepareThunk(void *c) {
+        return static_cast<Opd2515UsbNet *>(c)->powerPrepare();
+    }
+    static int powerOffThunk(void *c) {
+        return static_cast<Opd2515UsbNet *>(c)->powerOff();
+    }
+    static int powerOnThunk(void *c) {
+        return static_cast<Opd2515UsbNet *>(c)->powerOn();
+    }
+
+    void registerPowerContract() {
+        if (__atomic_exchange_n(&fPowerReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+        opd2515_net_sus::init(fSus, opd2515_net_sus::kUsbNet);
+        static Opd2515PowerDriver kDrv = {
+            "usbnet", kOpdPrioNet, 1u,
+            powerPrepareThunk, powerOffThunk, powerOnThunk, nullptr
+        };
+        kDrv.ctx = this;
+        const int rc = opd2515_power_register(&kDrv);
+        sm8845_usbcon_printf("[usbnet] power contract register rc=%d (prio=%u)\r\n", rc, kOpdPrioNet);
     }
 
 public:
@@ -165,7 +287,8 @@ public:
     UInt32 outputPacket(mbuf_t packet, void *) override {
         if (!packet) return EINVAL;
         fTxCalls++;
-        if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fTxBuf || !fTxLock || !sm8845_usbnet_active()) {
+        if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fTxBuf || !fTxLock || !sm8845_usbnet_active() ||
+            (fSusLock && fSus.gated)) {
             freePacket(packet);
             return ENOBUFS;
         }
@@ -177,6 +300,7 @@ public:
             freePacket(packet);
             return EINVAL;
         }
+        __atomic_fetch_add(&fTxInflight, 1u, __ATOMIC_SEQ_CST);
         IOLockLock(fTxLock);
         int sent = 0;
         if (mbuf_copydata(packet, 0, total, fTxBuf) == 0) {
@@ -184,6 +308,7 @@ public:
             sent = sm8845_usbnet_tx(fTxBuf, static_cast<uint32_t>(total));
         }
         IOLockUnlock(fTxLock);
+        __atomic_fetch_sub(&fTxInflight, 1u, __ATOMIC_SEQ_CST);
         freePacket(packet);
         return sent ? 0u : static_cast<UInt32>(ENOBUFS);
     }
@@ -261,9 +386,10 @@ bool Opd2515UsbNet::start(IOService *provider) {
     if (!IOEthernetController::start(provider)) return false;
 
     fTxLock = IOLockAlloc();
+    fSusLock = IOLockAlloc();
     fTxBuf = static_cast<uint8_t *>(IOMallocData(kUsbNetFrameCap));
     fRxBuf = static_cast<uint8_t *>(IOMallocData(kUsbNetFrameCap));
-    if (!fTxLock || !fTxBuf || !fRxBuf) return false;
+    if (!fTxLock || !fSusLock || !fTxBuf || !fRxBuf) return false;
 
     OSDictionary *media = OSDictionary::withCapacity(1);
     IONetworkMedium *autoMed = IONetworkMedium::medium(
@@ -298,6 +424,7 @@ bool Opd2515UsbNet::start(IOService *provider) {
     if (kernel_thread_start(rxWorkerEntry, this, &rxTh) == KERN_SUCCESS) {
         thread_deallocate(rxTh);
     }
+    registerPowerContract();
 
     IOLog("OPD2515-UsbNet: management en1 registered (MAC %02x:%02x:%02x:%02x:%02x:%02x, IOBuiltin=false)\n",
           fAddress[0], fAddress[1], fAddress[2], fAddress[3], fAddress[4], fAddress[5]);
@@ -308,6 +435,7 @@ bool Opd2515UsbNet::start(IOService *provider) {
 
 void Opd2515UsbNet::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    if (fSusLock) IOLockWakeup(fSusLock, &fSusEvt, false);
     if (fInterface) {
         detachInterface(fInterface);
         OSSafeReleaseNULL(fInterface);
@@ -319,6 +447,7 @@ void Opd2515UsbNet::free() {
     if (fTxBuf) { IOFreeData(fTxBuf, kUsbNetFrameCap); fTxBuf = nullptr; }
     if (fRxBuf) { IOFreeData(fRxBuf, kUsbNetFrameCap); fRxBuf = nullptr; }
     if (fTxLock) { IOLockFree(fTxLock); fTxLock = nullptr; }
+    if (fSusLock) { IOLockFree(fSusLock); fSusLock = nullptr; }
     IOEthernetController::free();
 }
 

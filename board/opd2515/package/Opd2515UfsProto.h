@@ -11,7 +11,9 @@
 //   ON:   platform  →  DDR votes restored     →  UFS Hibern8 exit (50)
 // That is the HARDWARE_REFERENCE.md:16 deadlock breaker: no UFS DMA while
 // DDR < 16.5 GB/s. ufsPreReadDdrBoost() is a bright-path patch and must not
-// run during off() — this machine gates IO so run_cmd_slot is never entered.
+// run during off() — the kernel run_cmd_slot gate (patch 0045) parks ALL
+// submitters (IOKit overlay + RootWindows/VFS sm8845_ufs_read_blocks) so
+// the boost hook is never entered while gated. Waiters are NOT inflight.
 #ifndef OPD2515_UFS_PROTO_H
 #define OPD2515_UFS_PROTO_H
 
@@ -21,6 +23,10 @@
 namespace opd2515_ufs_sus {
 
 constexpr uint32_t kDrainTimeoutMs = 500u;
+// Kernel run_cmd_slot gate (0045-opd2515-ufs-s2idle-gate.patch).
+// 2 s cap: boot-CPU sleep-poll must not deadlock if it accidentally issues IO.
+constexpr uint32_t kHwGateTimeoutMs = 2000u;
+constexpr uint32_t kHwGatePollMs    = 50u; // assert_wait_timeout slice in sm8845_ufs.c
 
 // UFSHCI 3.0 / 4.0 (JESD223) + in-tree sm8845_ufs.c (patch 0007).
 constexpr uint64_t kUfshcPhys = 0x01d84000ULL; // ufshc@1d84000 live.dts
@@ -80,13 +86,17 @@ inline const char *stateName(uint8_t st) {
 
 struct Machine {
     uint8_t  state;
-    uint8_t  gated;          // 1 = new IO parks (does not submit, does not error)
+    uint8_t  gated;          // 1 = IOKit overlay parks (does not submit, does not error)
     uint32_t inflight;       // IOKit + HW doorbell, sampled by drain
-    uint32_t parked;         // threads waiting on gated
+    uint32_t parked;         // IOKit threads waiting on gated
     uint32_t drainMs;
     uint32_t drainTimeoutMs;
     uint8_t  hibern8;        // 1 = DME_HIBER_ENTER succeeded
     uint8_t  fail;
+    uint8_t  hwGated;        // kernel run_cmd_slot gate (RootWindows/VFS cannot bypass)
+    uint32_t hwWaiters;      // threads in ufs_wait_ungated; NOT inflight
+    uint32_t hwTimeouts;     // 2 s anti-deadlock proceeds (did not drop the command)
+    uint32_t hwWaitMs;       // elapsed for the modeled waiter
 };
 
 inline void init(Machine &m) {
@@ -148,7 +158,30 @@ inline void finishOn(Machine &m) {
     m.fail           = 0u;
     m.drainMs        = 0u;
     m.inflight       = 0u;
+    m.hwGated        = 0u;
+    m.hwWaiters      = 0u;
+    m.hwWaitMs       = 0u;
     m.state          = kRunning;
+}
+
+// Kernel gate: off() sets this FIRST (before drain); on() clears it LAST.
+inline void setHwGated(Machine &m, int on) {
+    m.hwGated = on ? 1u : 0u;
+    if (!on) m.hwWaitMs = 0u;
+}
+
+// Modeled run_cmd_slot entry. Does not bump inflight and does not drop.
+// 0 = still gated (keep waiting), 1 = proceed (ungated),
+// 2 = proceed after 2 s timeout (anti-deadlock; command is NOT discarded).
+inline int hwGateWaitTick(Machine &m, uint32_t dtMs) {
+    if (m.hwGated == 0u) return 1;
+    m.hwWaitMs += dtMs;
+    if (m.hwWaitMs >= kHwGateTimeoutMs) {
+        m.hwTimeouts++;
+        m.hwWaitMs = 0u;
+        return 2;
+    }
+    return 0;
 }
 
 } // namespace opd2515_ufs_sus
