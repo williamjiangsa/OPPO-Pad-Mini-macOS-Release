@@ -130,6 +130,18 @@ def main():
                 if args.auto_login:
                     upstream.add_auto_login(scratch, *args.user.split(':', 1))
                 add_device_names(upstream, scratch, args.computer_name, args.local_host_name, args.host_name)
+                # Narrowed deny-exec no longer blocks cryptexd; disable mobileactivationd so launchd does
+                # not respawn it every ~10s (App Store hover / UI jank).
+                disabled_plist = scratch / 'private/var/db/com.apple.xpc.launchd/disabled.plist'
+                disabled_jobs = {}
+                if disabled_plist.is_file():
+                    disabled_jobs = upstream.plistlib.loads(disabled_plist.read_bytes())
+                disabled_jobs['com.apple.mobileactivationd'] = True
+                upstream.write_root(
+                    disabled_plist,
+                    upstream.plistlib.dumps(disabled_jobs, fmt=upstream.plistlib.FMT_XML),
+                    0o644,
+                )
                 upstream.remove_volume_logs(scratch)
                 # Fresh 2 GiB APFS volume holds only the kept files + symlinks; zero blocks are omitted by packed_ramdisk.
                 with upstream.new_volume(raw, f'{args.gib}g') as mount:
