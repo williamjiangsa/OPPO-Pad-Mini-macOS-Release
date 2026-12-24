@@ -6,10 +6,12 @@
 //   - board/opd2515/package/Opd2515WifiDpProto.h
 //   - board/opd2515/package/Opd2515Wpa2.h
 //   - board/opd2515/package/Opd2515WifiScan.h
+//   - board/opd2515/package/Opd2515LinkQuality.h
 //
 // Invoked automatically by scripts/preflight_audit.py (Gate C) with -Wall -Wextra -Werror
 // and AddressSanitizer + UndefinedBehaviorSanitizer.
 
+#include "Opd2515LinkQuality.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDpProto.h"
@@ -1801,6 +1803,66 @@ static void testBssPrimaryChannelAndBleed() {
     assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
 }
 
+// ---------------------------------------------------------------------------
+// BSD ifnet link-quality metric (Opd2515LinkQuality.h), consumed by
+// Opd2515WifiNet.cpp updateLinkQuality(). Fail-before-fix: before the driver was
+// wired up, ifnet_set_link_quality() was never called at all and configd published
+// "LinkQuality: off" on the 802.11 medium forever.
+//
+// Expected values come from XNU's IFNET_LQM_THRESH_* (net/if_private.h:344-351) and
+// the two independent thresholds documented in the header (Apple HT206207 roam
+// trigger -75 dBm, IEEE 802.11-2020 20 MHz MCS 0 sensitivity -82 dBm), NOT from this
+// code's own output.
+static void testLinkQualityMetric() {
+    using namespace opd2515_lqm;
+
+    // Value set is the XNU IFNET_LQM_THRESH_* ABI, not an invented scale.
+    assert(kLqmOff == -2 && kLqmUnknown == -1 && kLqmAbort == 10);
+    assert(kLqmMinimallyViable == 20 && kLqmPoor == 50 && kLqmGood == 100);
+    assert(kMacRoamTriggerDbm == -75 && kMcs0SensitivityDbm == -82);
+
+    // 1. Not authorized (no 4-way handshake / radio off) -> OFF regardless of signal.
+    assert(linkQuality(false, 0) == kLqmOff);
+    assert(linkQuality(false, -30) == kLqmOff);
+    assert(linkQuality(false, -75) == kLqmOff);
+    assert(linkQuality(false, -120) == kLqmOff);
+
+    // 2. rssi == 0 means "no measurement yet", never "0 dBm": report GOOD, not OFF,
+    //    so apsd is not held back while the first beacon measurement lands.
+    assert(linkQuality(true, 0) == kLqmGood);
+
+    // 3. At or above the macOS roam trigger -> GOOD (boundary is inclusive).
+    assert(linkQuality(true, -75) == kLqmGood);
+    assert(linkQuality(true, -74) == kLqmGood);
+    assert(linkQuality(true, -1) == kLqmGood);
+
+    // 4. Below the roam trigger but at or above MCS 0 sensitivity -> POOR.
+    assert(linkQuality(true, -76) == kLqmPoor);
+    assert(linkQuality(true, -81) == kLqmPoor);
+    assert(linkQuality(true, -82) == kLqmPoor);
+
+    // 5. Below MCS 0 sensitivity -> MINIMALLY_VIABLE (still usable, never ABORT).
+    assert(linkQuality(true, -83) == kLqmMinimallyViable);
+    assert(linkQuality(true, -95) == kLqmMinimallyViable);
+    assert(linkQuality(true, -128) == kLqmMinimallyViable);
+
+    // Invariants over the whole RSSI domain the driver can hand us (-200..0 dBm):
+    //   - ABORT (10) is NEVER reported; XNU drops established TCP connections on it.
+    //   - UNKNOWN (-1) is a local sentinel and never leaves this function.
+    //   - the mapping is monotonically non-decreasing in RSSI while authorized.
+    int32_t prev = kLqmOff;
+    for (int32_t rssi = -200; rssi <= 0; ++rssi) {
+        const int32_t q = linkQuality(true, rssi);
+        assert(q != kLqmAbort && q != kLqmUnknown && q != kLqmOff);
+        if (rssi != 0) { // 0 is the "unmeasured" escape hatch, not part of the ramp
+            assert(q >= prev);
+            prev = q;
+        }
+        assert(linkQuality(false, rssi) == kLqmOff);
+    }
+    assert(prev == kLqmGood);
+}
+
 int main() {
     testJoinBssSelection();
     testScanCacheRefresh();
@@ -1814,6 +1876,7 @@ int main() {
     testWpa3Interop();
     testWpa3SaePmfAndHe160();
     testWifiDiagAndVrmAgg();
-    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r) 100%% GREEN!\n");
+    testLinkQualityMetric();
+    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r + ifnet LQM) 100%% GREEN!\n");
     return 0;
 }
