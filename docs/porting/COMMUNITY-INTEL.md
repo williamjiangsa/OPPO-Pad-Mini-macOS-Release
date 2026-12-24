@@ -2,8 +2,8 @@
 
 > **执行**：工人 A · 阶段 0 / S0-3  
 > **分支 / HEAD**：`sh/orch/orch_my13vh8p_9vc3o9__A` @ `31a1710`  
-> **核实时间**：2026-12-24  
-> **说明**：本 worktree **未包含** `docs/porting/PHASE2-PLAN.md`（指挥官文档可能在其他分支）；下列编号按任务书与 PHASE2-PLAN 摘要列出。
+> **核实时间**：2026-12-24（**情报更正**同日晚：UniXNU #413/#428 HTTP 复核）  
+> **说明**：下列编号按任务书与 PHASE2-PLAN 列出；初版 #413 行已更正（见下表与「UniXNU 404 复核」）。
 
 ## 核实方法
 
@@ -14,7 +14,19 @@
 | 本仓 `git log` / `rg` | 与 `main` 线本地源码关系 |
 | 本机路径探测 | 一加参考仓是否已克隆 |
 
-**局限**：本机无 `gh` CLI；API 在批量拉取 PR files 时触发 **HTTP 403 rate limit**，PR #75/#77/#81/#89/#95/#106 的改动文件列表未再拉取，关系判断改以 PR 正文 + 本地 `rg`/路径存在性为准（下表已注明）。
+**局限**：本机无 `gh` CLI；API 在批量拉取时易 **HTTP 403 rate limit**；对 **存在性争议** 条目改用 **GitHub 网页 URL** 的 HTTP 状态码复核（见下）。
+
+### UniXNU #413 / #428 HTTP 复核（2026-12-24）
+
+| URL | HTTP | 说明 |
+|-----|------|------|
+| `https://github.com/GuangYiDing/UniXNU/issues/413` | **404** | **不存在**；工人 B SEC-02 先证；工人 A 同法复核 |
+| `https://github.com/GuangYiDing/UniXNU/issues/428` | **404** | **不存在**；初表误标为 open issue |
+| `https://github.com/GuangYiDing/UniXNU/pull/1` | **200** | 仓库公开可读，排除「403/权限导致假 404」 |
+
+**初版 #413「已核实」依据（已推翻）**：S0-3 首稿把 PHASE2-PLAN/任务书摘抄的「UniXNU #413（SEP/P-256）」写入总表，**未**对 issue URL 做 404 校验；与 OPPO **#97** 症状混写后呈「open issue」形态。**不当作证据**。
+
+**pipe2 追踪**：仍以 OPPO **#100**（closed，症状）+ 钉扎 `UniXNU@3af1880` `darwin26-syscalls.patch` 原文为准；**勿再引用 UniXNU #428 为 issue 编号**。
 
 ---
 
@@ -31,6 +43,8 @@
 | **OPPO #80** | 是 | **open** | 高密度 Apple 设备 + 跨信道 MCC 下 AirDrop 不稳：AWDL 8 槽 peer 僵尸化、`RX ADDBA_REQ q=0x0`（v0.5.2） | **部分含**：`CHANGELOG`/`3bf3c72` 曾 Closes #25 的 AWDL 全栈修复；`board/.../Opd2515WifiAwdl*.h` 与 xnu `0015-opd2515-awdl-allow-wifip2pd.patch` 在树内；Issue #80 仍 open（更新场景/弱信号驱逐） |
 | **OPPO #107** | 是 | **open** | 系统设置 Wi‑Fi「个人热点」分组间歇消失：`sharingd`/`SDHotspotAgent`/BLE Family CLink | **部分含**：`tests/test_unixnu_kernel_patches.py` 含 `sharingd` `SDHotspotAgent` 补丁位点；`scripts/diag_airdrop.py` 诊断 sharingd；**无**热点 UI 可见性根因修复；Issue open |
 | **OPPO #72** | 是 | **open** | Feature：真 s2idle/SS3 深睡与待机功耗，目标 8h 耗电 3–5% | **部分含**：`Opd2515PlatformSleep*.cpp`/`Opd2515Suspend.cpp` 已有 SS3 参数 `0x0200b354`、sequencer 与 `opd-sleep-en`；`Opd2515Suspend.cpp` 中 `opd2515_enter_platform_sleep` **仍为 stub**，`platform_live=0`；`docs/orchestration/POWER_TUNING.md` 写明真 s2idle 未实测 |
+| **OPPO #73** | 是 | **closed** | Feature/Question：安全更新路径与机制状态（SIP/AMFI/FileVault/Secure Boot 等）；维护者回复含逐项 **安全机制状态表**（含 Keychain/SEP 为 software-backed、无 hardware SEP keybag） | **外部基线（E1）**：与 [SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md) §2.1 对齐；**非**「待修复 issue」，供 SEC/文档引用 |
+| **OPPO #114** | 是 | **open** | v0.5.2：系统设置→隐私与安全「仍要打开」授权弹窗**管理员密码验证始终失败**（`ODErrorCredentialsMethodNotSupported` / 5100）；日志链：ShadowHash 用户但 ACM 数据要求 SEP 凭据 | **未含（E1）**：工人 B 定位链起点 `board/opd2515/board.toml:208` **`acm_fastsim=1`** → `coreautha`/`opendirectoryd` 拒绝 ShadowHash；见 SEC-SEP-ANALYSIS §3.2 C2；**无** boot-arg 修复合入 |
 | **OPPO PR #57** | 是 | **open**（未合并） | `OPDTouchControl` 可选 OLED 空闲 ULPS（默认关，Hot-Toggle） | **未含**：本地无 `Opd2515IdleDisplay*.h`（`glob **/Opd2515IdleDisplay*` 0 文件）；`rg ULPS` 仅有 `Opd2515DpuProbe`/热管理路径，非 PR #57 套件；API 列出 PR 改 22 文件含 `Opd2515IdleDisplayProto.h` |
 | **OPPO PR #67** | 是 | **open**（未合并） | 实验性 WPA2-Enterprise / 802.1X（EAP-TLS、`AUTH_UPPER=0x0080`、MSK 注入） | **未含**：`Opd2515Wpa2.h` 以 WPA2-PSK/WPA3-SAE 为主；`rg Enterprise\|EAP-TLS\|AUTH_UPPER` 无企业网路径；PR 改 `Opd2515Wifi.cpp` 等 8 文件 |
 | **OPPO PR #75** | 是 | **open**（未合并） | 相机预览：横屏 `rotationDeg=270` 上下颠倒；前后置 `mirrorX` 错误 | **冲突/未含**：`Opd2515CameraProto.h` 仍 `kCamFront → (270+disp)%360`（PR 提议统一 `(90+disp)%360`）；`rg mirrorX` 在 camera 包无命中；PR 未合并 |
@@ -41,8 +55,8 @@
 | **OPPO PR #95** | 是 | **open**（未合并） | WPA3-SAE H2E token IE 顺序、256-BSS **堆**缓存、热点扫描排队 | **部分含/可能冲突**：`Opd2515Sae.h` `saeBuildCommitFrame` 已有 H2E Container IE 路径（764–775 行），是否与 PR IEEE 顺序一致 **未 diff**（PR 未合并）；本地 `Opd2515WifiScan.h` 有 BSS 缓存辅助但 **未见** PR 所述 256 堆分配改动；`git log --grep="#95"` 无命中 |
 | **OPPO PR #101** | 是 | **open**（未合并） | 只读从 ColorOS QDCM JSON 提取 ICC（`scripts/extract_display...`） | **未含**：`glob **/extract_disp*` 0 文件；PR 未合并 |
 | **OPPO PR #106** | 是 | **open**（未合并） | DP EDID 分段 AUX 读取重试（HDMI 桥 MOT/全 0xFF） | **未含**：`Opd2515Dp.cpp` 有 EDID 读取但 `rg readEdidBlockRobust\|EdidBlockIo` 0 命中；PR 未合并 |
-| **UniXNU #413** | 是 | **open**（issue） | OPD2515：`SecureEnclave.isAvailable==true` 但 P-256 Secure Enclave 密钥创建失败（-26275），影响 Codex 远程授权 | **未含**：与 OPPO #97 同类；`board.toml` 无硬件 SEP；无 UniXNU 安全处理器仿真修复；本仓仅软件 AES/KeyStore 探针 |
-| **UniXNU #428** | 是 | **open**（issue） | `pipe2` #148：`copyout` 写 fd 但未填 `retval[0..1]` → 用户态得到 `{0,0}` 并泄漏 fd | **未含**：与 OPPO #100 同源；钉扎 `UniXNU@3af1880` 补丁仍为上表 #100 所证 buggy 实现；Issue open |
+| **UniXNU #413** | **否** | **不存在** | 任务书曾引「SE 可用但 P-256 失败 / Codex 授权」 | **无效编号**：`https://github.com/GuangYiDing/UniXNU/issues/413` → **HTTP 404**（B 复核 2026-12-24；A 同法复核）。立项改 OPPO **#97** / **#114** + [SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md) |
+| **UniXNU #428** | **否** | **不存在** | 曾被当作 `pipe2` 上游 issue | **无效编号**：`https://github.com/GuangYiDing/UniXNU/issues/428` → **HTTP 404**（A 复核 2026-12-24）。`pipe2` 仅以 OPPO **#100** + 钉扎补丁为准 |
 | **一加 v0.13.0** | 是（Release） | 已发布 | `yzddmr6/onepluspad-2pro-macos`：macOS **26C62** 正式版、预构建包免 Xcode/KDK、12/16 GB 通用内存表、低电量模式、Turnip/图形补丁清理、文档重写 | **未移植**：本 OPPO 线仍 **26C5035r**（`board.toml`/文档）；无 `tools/build bundle --prebuilt` 一加式流水线；仅设计借鉴（注释中 onepluspad 睡眠/安装思路） |
 | **一加 v0.13.1** | 是（Release） | 已发布 | 修复预构建驱动指纹随 Python 版本漂移（#396）；合入 7 项社区 PR（键盘盖蓝牙键位、触控 SPI 性能、Wi‑Fi 省电、调频、Metal Inf、状态栏、跑分） | **未含**：OPPO 构建链仍 `prepare_runtime_inputs.py` + 自有 Gate C，无一加 #396 指纹算法；个别主题（Wi‑Fi 省电、Metal）可能在 AdrenoMetal 分叉独立演进，**无**自动跟踪 |
 | **一加 v0.14.0** | 是（Release） | 已发布 | 平板端安装器、`tools/install update` 保数据；USB 外设/80 W 快充；EEVEE/Telegram/Spotlight 修复；存储性能；Pad 4 Pro / Pad 3 型号 | **部分含（异构）**：本仓 `installer/` 自有 Python 后端（注释声明 follow onepluspad 设计）；**无**一加 `installer.img`/`erhai-installer` 同款产物；USB/快充/存储与 OPPO 驱动独立 |
@@ -65,7 +79,7 @@
 ## 横切结论（供指挥官派工）
 
 1. **所列 OPPO PR #57–#106 均未合并**（API `merged: false`，`git log --grep="PR#"` 无合并记录）。  
-2. **P0 阻塞项**：`pipe2`（#100 closed 但 #428 open，钉扎 UniXNU 仍有问题）、SEP/P-256（#97 + UniXNU #413）在本地树 **无修复**。  
+2. **P0 阻塞项**：`pipe2`（OPPO **#100** closed，钉扎 UniXNU 补丁仍有问题；**UniXNU #428 不存在**）、SEP/凭据（OPPO **#97** + **#114**；**UniXNU #413 不存在**）在本地树 **无修复**；分析见 [SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md)。  
 3. **功耗/睡眠**：#72、PR #81/#89 与本地 `Opd2515Suspend`/`POWER_TUNING.md` 表述一致——**基础设施部分在树内，真深睡与 <1 W 目标未 closing**。  
 4. **一加 v0.13–v0.14.1**：Release 情报已联网核实；**移植工作未开始**，参考仓需维护者本机自行 clone。  
 5. **BLOCKED 项**：无（Issue/PR/Release 均成功命中）；仅 **PR 文件级 API 明细**因 rate limit 未拉全，已用本地 grep 补足关系判断。
@@ -77,6 +91,11 @@
 ```bash
 # OPPO 远程元数据（示例）
 curl -sS "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/85" | python3 -c "import sys,json; d=json.load(sys.stdin,strict=False); print(d['state'], d['title'][:80])"
+
+# UniXNU issue 存在性（网页 HTTP 码）
+curl -sS -o /dev/null -w '%{http_code}\n' -L https://github.com/GuangYiDing/UniXNU/issues/413
+curl -sS -o /dev/null -w '%{http_code}\n' -L https://github.com/GuangYiDing/UniXNU/issues/428
+curl -sS -o /dev/null -w '%{http_code}\n' -L https://github.com/GuangYiDing/UniXNU/pull/1
 
 # UniXNU pipe2 钉扎抽检
 curl -sS "https://raw.githubusercontent.com/GuangYiDing/UniXNU/3af1880/patches/xnu-12377/darwin26-syscalls.patch" | rg "pipe2|retval"
