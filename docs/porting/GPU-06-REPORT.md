@@ -2,7 +2,8 @@
 
 > 阶段 2 GPU 线第六项。落点在本仓内核 `Opd2515AgxAccelerator`（工人 A 已确认用户态 AdrenoMetal `opd2515` **无** Recovery 对应物）。  
 > 参考一加仓 `/Users/mac/Project/onepluspad-2pro-macos`：`A830Recovery.h`（约 201 行头文件；计划里的「393 行」含实现侧）+ `drivers/soc/gpu/tests/hang-recovery.cpp`（main 上 829 行）。  
-> 日期：2026-12-24。本设备真机 A/B：**BLOCKED**（待阶段 1）。**未提交、未推送**（本轮包装器禁止 GPU-06 commit）。
+> 日期：2026-12-24。本设备真机 A/B：**BLOCKED**（待阶段 1）。未推送。  
+> **入库**：面板先以 `6b93326`（「指挥部工人 D 的改动」）收下 8 文件；其后 `0d610ef` 合入 E，无法改写该提交信息。本提交将标题对齐任务书，并更正本段状态。
 
 ## 1. 根因
 
