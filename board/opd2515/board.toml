@@ -17,6 +17,9 @@ schema_version = 2
 name = "opd2515"
 soc = "SM8845"
 soc_source = "sm8845"
+# Canonical value: pins/apple.lock.toml [macos].os_profile.
+# UniXNU (and tests) parse this file directly — NOT via scripts/apple_pins.py.
+# Keep in sync on IPSW migration; this line is a documented redundancy.
 os_profile = "macos-27.3-26C5035r"
 description = "OPPO Pad Mini (OPD2515 / OP6548L1, Qualcomm SM8845P / Alor, 12 GB RAM)"
 kit = "opd2515"
@@ -261,6 +264,8 @@ kernel_args = [
 
 [payload.adt]
 # Mac17,11 (K114cAP) chip ID from profiles/os/macos-27.3-26C5035r.
+# Canonical int/hex: pins/apple.lock.toml [macos].chip_id / chip_id_hex.
+# UniXNU ADT payload consumes this string directly — documented redundancy.
 chip_id = "6050"
 # 6 GiB fallback; DarwinDynamicHighWindowSize expands to the full high-DDR bank (~9.8 GiB)
 # and records every firmware hole in darwinboot-memory-excluded.
@@ -347,4 +352,5 @@ vmm-present = 1
 unixnu = "../../work/UniXNU"
 
 [package.defconfig]
+# Key matches [macos].os_profile in pins/apple.lock.toml (UniXNU package map; redundant).
 "macos-27.3-26C5035r" = "opd2515_macos_defconfig"

@@ -25,10 +25,13 @@ public enum OPDUpdaterConstants {
     public static let maxLeaseSeconds: Int32 = 180
     // Offline-generated Ed25519 public key (private key stored offline in gitignored capture/.ota_keys/)
     public static let defaultPublicKeyHex = "04b9d0d688a26abfcf2045794579697050623766800efe10643abd02779ecf1c"
-    // Canonical VROOTC01 content digest for pinned macOS 27.3 (26C5035r) OS/SystemOS/App root windows
+    // Canonical VROOTC01 content digest for pinned macOS 27.3 (26C5035r) OS/SystemOS/App root windows.
+    // Keep in sync with pins/apple.lock.toml [vroot].content_sha256 — OPDUpdater
+    // build_and_install.sh is a plain `swiftc` of the three sources (no codegen).
     public static let pinned26C5035rRootContentSha256 = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
     // Known maintainer-signed VROOTB01 bundle SHA-256 published in legacy v0.5.0/v0.5.1 manifests,
-    // cryptographically proven to carry pinned26C5035rRootContentSha256
+    // cryptographically proven to carry pinned26C5035rRootContentSha256.
+    // Keep in sync with pins/apple.lock.toml [vroot].official_bundle_sha256 (no codegen).
     public static let pinnedOfficial26C5035rVrootSha256 = "51a95d311f3d4174cb2aed739a45c3eb466b995d8d89a98d4fe26f65f3f1d620"
 }
 

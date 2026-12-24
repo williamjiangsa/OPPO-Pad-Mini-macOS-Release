@@ -30,6 +30,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import http.client
+import importlib.util
 import io
 import json
 import os
@@ -55,53 +56,30 @@ MIB = 1 << 20
 BLOCK_4K = 4096
 CHUNK = 8 * MIB
 
-DEFAULT_IPSW_URL = (
-    "https://updates.cdn-apple.com/2026FallSeed/"
-    "53df7654-4865-4259-8dae-30177b76f104/"
-    "UniversalMac_27.3_26C5035r_Restore.ipsw"
-)
 
-TARGET_PROFILE = {
-    "product": "Mac17,11",
-    "version": "27.3",
-    "build": "26C5035r",
-    "device_class": "k114cap",
-    "chip_id": 0x6050,
-    "board_id": 4,
-}
+def _load_apple_pins():
+    """Import scripts/apple_pins.py by path so importlib loaders (tests) still work."""
+    pins_py = Path(__file__).resolve().parent / "apple_pins.py"
+    spec = importlib.util.spec_from_file_location("apple_pins", pins_py)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {pins_py}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("apple_pins", mod)
+    spec.loader.exec_module(mod)
+    return mod.load_apple_pins()
 
+
+# Canonical pins live in pins/apple.lock.toml (scripts/apple_pins.py).
+_APPLE_PINS = _load_apple_pins()
+DEFAULT_IPSW_URL = _APPLE_PINS.ipsw_url
+TARGET_PROFILE = _APPLE_PINS.target_profile
 # Exact verified-root pins extracted from releases/opd2515-macos-27.3-boot.img
 # (::/EFI/UniXNU/Payloads/kernel.macho.vroot). Every built SHNGROOT v2 image
 # MUST match these pins bit-for-bit or Opd2515RootWindows.cpp will refuse it.
-PINNED_WINDOWS = [
-    {
-        "name": "OS",
-        "component": "OS",
-        "volume_uuid": "84581E99-85BE-4957-AC53-2947E887B3E4",
-        "image_bytes": 14493417472,
-        "blocks": 3538432,
-        "image_sha256": "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70",
-        "table_sha256": "f10b77a0b2f0475c296a66c69ec3c1d26598dbca3e6b09751a0b1cc31af533b0",
-    },
-    {
-        "name": "SystemOS",
-        "component": "Cryptex1,SystemOS",
-        "volume_uuid": "6678E466-2F88-4C56-9408-DC7361BAA0BA",
-        "image_bytes": 2917138432,
-        "blocks": 712192,
-        "image_sha256": "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3",
-        "table_sha256": "48402d8eccea26cd5e226830f97a08fe3c1d8d2265bdd38977c39b761a79d608",
-    },
-    {
-        "name": "App",
-        "component": "Cryptex1,AppOS",
-        "volume_uuid": "F2AEA010-C8EB-4AF8-92A9-4B90781CD668",
-        "image_bytes": 54525952,
-        "blocks": 13312,
-        "image_sha256": "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
-        "table_sha256": "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62",
-    },
-]
+PINNED_WINDOWS = _APPLE_PINS.pinned_windows
+_SHNGROOT_CACHE_DIR = _APPLE_PINS.shngroot_cache_dir
+_SHNGROOT_OUT = _APPLE_PINS.shngroot_out
+_SHNGROOT_REPORT = _APPLE_PINS.shngroot_report
 
 
 class BuildError(RuntimeError):
@@ -1450,9 +1428,13 @@ def verify_shngroot(img_path: Path, check_pins: bool = True) -> dict:
                 if wname not in entries or vname not in entries:
                     raise BuildError(f"{img_path}: missing pinned entry {wname} or {vname}")
                 if entries[wname]["size"] != w["image_bytes"] or entries[wname]["sha256"] != w["image_sha256"]:
-                    raise BuildError(f"{img_path}: {wname} does not match OPD2515 26C5035r pin!")
+                    raise BuildError(
+                        f"{img_path}: {wname} does not match OPD2515 {TARGET_PROFILE['build']} pin!"
+                    )
                 if entries[vname]["size"] != w["blocks"] * 32 or entries[vname]["sha256"] != w["table_sha256"]:
-                    raise BuildError(f"{img_path}: {vname} does not match OPD2515 26C5035r pin!")
+                    raise BuildError(
+                        f"{img_path}: {vname} does not match OPD2515 {TARGET_PROFILE['build']} pin!"
+                    )
             log("ALL 6 ENTRIES MATCH OPD2515 kernel.macho.vroot PINS 100%!")
 
     return {"version": ver, "count": count, "image_bytes": total_bytes, "entries": entries}
@@ -1508,12 +1490,15 @@ def run_self_test(
 def main(argv: list[str] | None = None) -> int:
     global _PROGRESS_NDJSON
     ap = argparse.ArgumentParser(
-        description="Build & verify the 16.395 GiB SHNGROOT v2 macOS 27.3 (26C5035r) root image for OPD2515"
+        description=(
+            f"Build & verify the 16.395 GiB SHNGROOT v2 macOS {TARGET_PROFILE['version']} "
+            f"({TARGET_PROFILE['build']}) root image for OPD2515"
+        )
     )
     ap.add_argument("--ipsw", default=DEFAULT_IPSW_URL,
-                    help="Local path or HTTPS URL to UniversalMac_27.3_26C5035r_Restore.ipsw (default: Apple CDN)")
+                    help=f"Local path or HTTPS URL to {_APPLE_PINS.ipsw_filename} (default: Apple CDN)")
     ap.add_argument("--out", type=Path, default=None,
-                    help="Output SHNGROOT v2 image path (default: ./shngroot-opd2515-26C5035r.img). Mutually exclusive with --out-blockdev.")
+                    help=f"Output SHNGROOT v2 image path (default: ./{_SHNGROOT_OUT}). Mutually exclusive with --out-blockdev.")
     ap.add_argument("--out-blockdev", type=Path, default=None,
                     help="Tablet-only: stream SHNGROOT at final offsets onto this block device (requires Linux + --allow-blockdev + sysfs partname=unixnu)")
     ap.add_argument("--allow-blockdev", action="store_true",
@@ -1522,7 +1507,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="Emit one JSON progress object per line on stdout (type/stage/message/fraction), matching ota_local_build.emit_progress")
     ap.add_argument("--resume-state", type=Path, default=None,
                     help="JSON resume file (window granularity: next_offset + completed_windows). Atomic replace; 4KiB vroot spot-check before continue")
-    ap.add_argument("--cache-dir", type=Path, default=Path(".shngroot-cache/26C5035r"),
+    ap.add_argument("--cache-dir", type=Path, default=Path(_SHNGROOT_CACHE_DIR),
                     help="Cache directory for extracted DMG members")
     ap.add_argument("--jobs", type=int, default=16, help="Parallel HTTP range workers for remote IPSW (1..32, default: 16)")
     ap.add_argument("--check-only", action="store_true", help="Verify host tools & IPSW manifest without downloading/building")
@@ -1547,7 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise BuildError("--self-test refuses --out-blockdev (will not write synthetic data to a block device)")
             validate_blockdev_target(args.out_blockdev, allow_blockdev=args.allow_blockdev)
         if args.out is None and args.out_blockdev is None:
-            args.out = Path("shngroot-opd2515-26C5035r.img")
+            args.out = Path(_SHNGROOT_OUT)
 
         if args.self_test:
             argv_list = argv if argv is not None else sys.argv
@@ -1642,7 +1627,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.resume_state is not None:
             rep_path = Path(args.resume_state).with_name("shngroot-report.json")
         else:
-            rep_path = Path("shngroot-opd2515-26C5035r.json")
+            rep_path = Path(_SHNGROOT_REPORT)
         rep_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         dest = args.out_blockdev if args.out_blockdev is not None else args.out
         log("=" * 72)
