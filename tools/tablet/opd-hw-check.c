@@ -137,9 +137,25 @@ static void printJson(const Opd2515CoreTelemetryV1 *c, const Opd2515SubsysSnapsh
     printf("  \"uptimeMs\": %llu,\n", (unsigned long long)c->uptimeMs);
     printf("  \"flags\": %u,\n", c->flags);
     printf("  \"cpu\": {\"perfMhz\": %u, \"primeMhz\": %u, \"freqGovOn\": %u, \"thermalPressure\": %u, "
-           "\"idleMode\": %u, \"wfiPct\": %u, \"c4Pct\": %u, \"cl5Pct\": %u, \"ss3Pct\": %u, \"idleFailCnt\": %u},\n",
+           "\"idleMode\": %u, \"wfiPct\": %u, \"c4Pct\": %u, \"cl5Pct\": %u, \"ss3Pct\": %u, \"idleFailCnt\": %u,\n",
            c->cpuPerfMhz, c->cpuPrimeMhz, c->freqGovOn, c->thermalPressure,
            c->idleMode, c->wfiPct, c->c4Pct, c->cl5Pct, c->ss3Pct, c->idleFailCnt);
+    printf("          \"opp\": [");
+    for (uint32_t d = 0; d < OPD_CPU_OPP_DOMAINS; ++d) {
+        const uint32_t n = c->cpuLevelCount[d];
+        const uint32_t nclip = (n > OPD_CPU_OPP_LEVELS) ? OPD_CPU_OPP_LEVELS : n;
+        printf("%s{\"domain\": %u, \"curLevelIdx\": %u, \"levelsKhz\": [",
+               d ? ", " : "", d, (unsigned)c->cpuCurLevelIdx[d]);
+        for (uint32_t i = 0; i < nclip; ++i) {
+            printf("%s%u", i ? ", " : "", c->cpuLevelKhz[d][i]);
+        }
+        printf("], \"residencyMs\": [");
+        for (uint32_t i = 0; i < nclip; ++i) {
+            printf("%s%llu", i ? ", " : "", (unsigned long long)c->cpuResidencyMs[d][i]);
+        }
+        printf("]}");
+    }
+    printf("]},\n");
     printf("  \"thermal\": {\"validCount\": %u, \"maxC\": %.1f, \"hotIdx\": %u, "
            "\"zonesC\": {\"perf\": %.1f, \"prime\": %.1f, \"gpu\": %.1f, \"ddr\": %.1f, \"nsp\": %.1f, \"mdm\": %.1f}, \"sensorsDeciC\": [",
            c->tsensValidCount, c->tsensMaxDeciC / 10.0, c->tsensHotIdx,

@@ -13,8 +13,10 @@
 extern "C" {
 #endif
 
-#define OPD_TELEMETRY_ABI_VERSION   1u
+#define OPD_TELEMETRY_ABI_VERSION   2u
 #define OPD_TSENS_SENSOR_COUNT      49u
+#define OPD_CPU_OPP_DOMAINS         2u   // must match opd2515_power::kScmiMaxDomains
+#define OPD_CPU_OPP_LEVELS          32u  // must match opd2515_power::kScmiMaxLevels
 #define OPD_TSENS_INVALID_DECI_C    (-1000)
 #define OPD_SMMU_LED_COUNT          7u
 #define OPD_SMMU_FSR_UNAVAILABLE    0xFFFFFFFFu
@@ -43,6 +45,7 @@ extern "C" {
 #define OPD_TELEM_FLAG_PSCI         (1u << 6)
 #define OPD_TELEM_FLAG_FASTCHG      (1u << 7)
 #define OPD_TELEM_FLAG_FB_PERF_FULL (1u << 8)
+#define OPD_TELEM_FLAG_CPU_OPP_HIST (1u << 9)
 
 // Canonical SMMU LED slot indices in Opd2515CoreTelemetryV1.smmuCbFsr[7]
 enum {
@@ -159,6 +162,14 @@ typedef struct Opd2515CoreTelemetryV1 {
     uint32_t subsysCount;
     uint32_t subsysFaultMask;
     uint32_t smmuCbFsr[OPD_SMMU_LED_COUNT];
+
+    // CPU OPP residency histogram (ABI v2 append, 776 bytes, cumulative 1072).
+    // OnePlus-style cpu<d>-levels-khz × cpu<d>-residency-ms. Unused slots are 0.
+    uint8_t  cpuLevelCount[OPD_CPU_OPP_DOMAINS];
+    uint8_t  cpuCurLevelIdx[OPD_CPU_OPP_DOMAINS]; // 0xFF if unknown
+    uint32_t padCpuHist;
+    uint32_t cpuLevelKhz[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS];
+    uint64_t cpuResidencyMs[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS];
 } Opd2515CoreTelemetryV1;
 
 typedef struct Opd2515SubsysKvV1 {
@@ -222,12 +233,18 @@ typedef struct Opd2515TsensZones {
 } Opd2515TsensZones;
 
 #ifdef __cplusplus
-static_assert(sizeof(Opd2515CoreTelemetryV1) == 296, "Opd2515CoreTelemetryV1 ABI size");
+static_assert(sizeof(Opd2515CoreTelemetryV1) == 1072, "Opd2515CoreTelemetryV1 ABI size");
+static_assert(offsetof(Opd2515CoreTelemetryV1, smmuErrCount) == 256, "v1 health ledger offset");
+static_assert(offsetof(Opd2515CoreTelemetryV1, cpuLevelCount) == 296, "v2 hist append offset");
+static_assert(offsetof(Opd2515CoreTelemetryV1, cpuResidencyMs) == 560, "v2 residency offset");
 static_assert(sizeof(Opd2515SubsysKvV1) == 44, "Opd2515SubsysKvV1 ABI size");
 static_assert(sizeof(Opd2515SubsysEntryV1) == 392, "Opd2515SubsysEntryV1 ABI size");
 static_assert(sizeof(Opd2515SubsysSnapshotV1) == 24 + 32 * 392, "Opd2515SubsysSnapshotV1 ABI size");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(Opd2515CoreTelemetryV1) == 296, "Opd2515CoreTelemetryV1 ABI size");
+_Static_assert(sizeof(Opd2515CoreTelemetryV1) == 1072, "Opd2515CoreTelemetryV1 ABI size");
+_Static_assert(offsetof(Opd2515CoreTelemetryV1, smmuErrCount) == 256, "v1 health ledger offset");
+_Static_assert(offsetof(Opd2515CoreTelemetryV1, cpuLevelCount) == 296, "v2 hist append offset");
+_Static_assert(offsetof(Opd2515CoreTelemetryV1, cpuResidencyMs) == 560, "v2 residency offset");
 _Static_assert(sizeof(Opd2515SubsysKvV1) == 44, "Opd2515SubsysKvV1 ABI size");
 _Static_assert(sizeof(Opd2515SubsysEntryV1) == 392, "Opd2515SubsysEntryV1 ABI size");
 _Static_assert(sizeof(Opd2515SubsysSnapshotV1) == 24 + 32 * 392, "Opd2515SubsysSnapshotV1 ABI size");

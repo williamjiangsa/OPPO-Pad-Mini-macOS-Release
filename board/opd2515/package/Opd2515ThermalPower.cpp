@@ -41,8 +41,8 @@ extern "C" {
 using namespace opd2515_power;
 static_assert(opd2515_lpm_bridge::kLpmConservativeProfile == kThermalProfileBalanced,
               "LPM conservative profile must stay ThermalProfile Balanced");
-
-extern struct sysctl_oid_list sysctl__kern_children;
+static_assert(OPD_CPU_OPP_DOMAINS == kScmiMaxDomains, "telemetry OPP domain count");
+static_assert(OPD_CPU_OPP_LEVELS == kScmiMaxLevels, "telemetry OPP level cap");
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
@@ -266,6 +266,25 @@ struct ScmiState {
 
 static ScmiState gScmi = {};
 
+// Per-domain per-level residency (ms of mach_absolute_time, not gov ticks).
+// Written only on the scmiFastSet switch path (governor thread or stage7 worker).
+static uint64_t gOppResidencyMs[kScmiMaxDomains][kScmiMaxLevels] = {};
+static uint64_t gOppLastMarkMs[kScmiMaxDomains] = {};
+static uint32_t gOppLastIdx[kScmiMaxDomains] = { ~0u, ~0u };
+
+__attribute__((noinline))
+static void oppHistOnSwitch(uint32_t d, uint32_t newIdx) {
+    if (d >= kScmiMaxDomains || newIdx >= kScmiMaxLevels) return;
+    const uint64_t now = nowMs();
+    const uint32_t prev = __atomic_load_n(&gOppLastIdx[d], __ATOMIC_RELAXED);
+    const uint64_t mark = __atomic_load_n(&gOppLastMarkMs[d], __ATOMIC_RELAXED);
+    if (prev < kScmiMaxLevels && mark != 0ULL && now >= mark) {
+        __atomic_fetch_add(&gOppResidencyMs[d][prev], now - mark, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&gOppLastIdx[d], newIdx, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOppLastMarkMs[d], now, __ATOMIC_RELAXED);
+}
+
 static bool scmiEnsureMapped() {
     if (gScmi.mapped) return true;
     if (!gScmi.pdp0Va)   gScmi.pdp0Map  = mapDevicePage(kPdp0TxPhys, &gScmi.pdp0Va);
@@ -448,12 +467,16 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
     // Skip redundant FastChannel doorbell when the target equals the last issued value.
     // onepluspad-class skip: same OPP re-issue was the bulk of idle SCMI traffic.
     if (scmiFastSetShouldSkip(ds.curLevel, ds.curKhz, lvlVal, khz)) {
+        if (__atomic_load_n(&gOppLastMarkMs[d], __ATOMIC_RELAXED) == 0ULL) {
+            oppHistOnSwitch(d, idx);
+        }
         return true;
     }
     mmioWr32(base, chanOff, lvlVal);
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(base, dbOff, static_cast<uint32_t>(ds.fcSet.dbSet));
     __asm__ volatile("dsb sy" ::: "memory");
+    oppHistOnSwitch(d, idx);
     ds.curLevel = lvlVal;
     ds.curKhz   = khz;
     return true;
@@ -2220,12 +2243,11 @@ static int parseStage7Cmd(const char *line) {
 }
 
 // ----------------------------------------------------------------------------
-// macOS Low Power Mode bridge: kern.opd2515.lpm (root RW, kRwIntRoot).
-// Attaches as a child of the existing HwMon `kern.opd2515` node. Does not
-// touch govThreadMain / govTickOnce thermal or frequency math.
+// macOS Low Power Mode bridge handler. Registration lives in Opd2515HwMon.cpp
+// (`regChild(..., kRwIntRoot)` -> kern.opd2515.lpm). Does not touch
+// govThreadMain / govTickOnce thermal or frequency math.
 // ----------------------------------------------------------------------------
 static opd2515_lpm_bridge::LpmKernelState gLpmBridge = {};
-static struct sysctl_oid gOidLpm = {};
 
 static int sysctlLpm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(__atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE));
@@ -2260,47 +2282,27 @@ static int sysctlLpm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 }
 
 __attribute__((noinline))
-static struct sysctl_oid_list *findOpd2515Children(void) {
-    struct sysctl_oid *oid = nullptr;
-    SLIST_FOREACH(oid, &sysctl__kern_children, oid_link) {
-        if (oid == nullptr || oid->oid_name == nullptr) continue;
-        if ((oid->oid_kind & CTLTYPE) != CTLTYPE_NODE) continue;
-        if (strcmp(oid->oid_name, "opd2515") != 0) continue;
-        return static_cast<struct sysctl_oid_list *>(oid->oid_arg1);
-    }
-    return nullptr;
-}
-
-static void registerLpmChild(struct sysctl_oid_list *parent) {
-    // Same kRwIntRoot / regChild pattern as Opd2515HwMon.cpp (root-only RW int).
-    const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    memset(&gOidLpm, 0, sizeof(gOidLpm));
-    gOidLpm.oid_parent  = parent;
-    gOidLpm.oid_number  = OID_AUTO;
-    gOidLpm.oid_kind    = kRwIntRoot;
-    gOidLpm.oid_name    = "lpm";
-    gOidLpm.oid_handler = sysctlLpm;
-    gOidLpm.oid_fmt     = "I";
-    gOidLpm.oid_descr   = "macOS Low Power Mode bridge (0=restore user profile, 1=Balanced)";
-    gOidLpm.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gOidLpm);
-}
-
-static void lpmSysctlRegisterThread(void *, wait_result_t) {
-    // thermal_power_init runs before hwmon_init; wait for kern.opd2515 parent.
-    // Do not create a second "opd2515" node (would shadow hwmon children).
-    for (uint32_t i = 0u; i < 50u; ++i) {
-        struct sysctl_oid_list *parent = findOpd2515Children();
-        if (parent != nullptr) {
-            registerLpmChild(parent);
-            sm8845_usbcon_printf("\r\n[lpm] sysctl kern.opd2515.lpm registered\r\n");
-            thread_terminate(current_thread());
-            return;
+static void fillCpuOppHist(uint8_t count[OPD_CPU_OPP_DOMAINS],
+                           uint8_t curIdx[OPD_CPU_OPP_DOMAINS],
+                           uint32_t khz[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS],
+                           uint64_t ms[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS]) {
+    const uint64_t now = nowMs();
+    for (uint32_t d = 0u; d < OPD_CPU_OPP_DOMAINS; ++d) {
+        uint32_t n = gScmi.dom[d].numLevels;
+        if (n > OPD_CPU_OPP_LEVELS) n = OPD_CPU_OPP_LEVELS;
+        const uint32_t idx = __atomic_load_n(&gOppLastIdx[d], __ATOMIC_RELAXED);
+        const uint64_t mark = __atomic_load_n(&gOppLastMarkMs[d], __ATOMIC_RELAXED);
+        if (count) count[d] = static_cast<uint8_t>(n);
+        if (curIdx) curIdx[d] = (idx < n) ? static_cast<uint8_t>(idx) : 0xFFu;
+        for (uint32_t i = 0u; i < OPD_CPU_OPP_LEVELS; ++i) {
+            uint64_t r = __atomic_load_n(&gOppResidencyMs[d][i], __ATOMIC_RELAXED);
+            if (i == idx && idx < n && mark != 0ULL && now >= mark) {
+                r += now - mark;
+            }
+            if (khz) khz[d][i] = (i < n) ? gScmi.dom[d].levels[i].khz : 0u;
+            if (ms)  ms[d][i]  = r;
         }
-        IOSleep(20u);
     }
-    sm8845_usbcon_printf("\r\n[lpm] sysctl kern.opd2515.lpm NOT registered (parent missing)\r\n");
-    thread_terminate(current_thread());
 }
 
 } // namespace
@@ -2421,6 +2423,19 @@ extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
     if (outDdrKbps)  *outDdrKbps  = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
 }
 
+extern "C" void opd2515_thermal_get_cpu_opp_hist(
+    uint8_t count[OPD_CPU_OPP_DOMAINS],
+    uint8_t curIdx[OPD_CPU_OPP_DOMAINS],
+    uint32_t khz[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS],
+    uint64_t ms[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS]) {
+    fillCpuOppHist(count, curIdx, khz, ms);
+}
+
+extern "C" int opd2515_thermal_sysctl_lpm(struct sysctl_oid *oid, void *arg1, int arg2,
+                                         struct sysctl_req *req) {
+    return sysctlLpm(oid, arg1, arg2, req);
+}
+
 extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     if (!arg) return 0;
     if (strcmp(arg, "pm status") == 0 || strcmp(arg, "pm") == 0) {
@@ -2496,12 +2511,6 @@ extern "C" void opd2515_thermal_power_init(void) {
     gTsens.cachedGpuDeciC = kTsensInvalidDeciC;
     gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
     sm8845_usbcon_register_cmd(parseStage7Cmd);
-    {
-        thread_t th = nullptr;
-        if (kernel_thread_start(lpmSysctlRegisterThread, nullptr, &th) == KERN_SUCCESS) {
-            thread_deallocate(th);
-        }
-    }
 
     uint32_t s7 = 2u; // default = former opd-stage7=2 (gov + DCVS + IFPC + C4/CL5)
     uint32_t s7off = 0u, rel = 0u, cl5off = 0u;
