@@ -60,30 +60,6 @@ def fetch_pmset_assertions(target: str, is_ipv6: bool, *, dry_run: bool) -> str:
     return out
 
 
-def _ssh_shell(target: str, is_ipv6: bool, script: str, *, timeout: float) -> tuple[int, str, str]:
-    import subprocess
-
-    cmd = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-    ]
-    if is_ipv6:
-        cmd.extend(["-6"])
-    cmd.extend([target, "/bin/sh", "-c", script])
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout or ""
-        err = (exc.stderr or "") + " (timeout)"
-        return 124, out if isinstance(out, str) else out.decode(), err
-
-
 @dataclass
 class HookContext:
     dry_run: bool
