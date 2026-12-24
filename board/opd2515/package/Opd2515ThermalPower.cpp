@@ -1208,12 +1208,12 @@ static void govTickOnce() {
                                  desktopIdle ? (ms + static_cast<uint64_t>(kGovIdleBackoffMs)) : 0ULL,
                                  __ATOMIC_RELEASE);
             }
-            if (!doDvfs) {
-                govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive);
-                return;
-            }
+            // K4.1 / UFS integrity: never return here. DDR auto-vote must still run
+            // after this freqGovOn block, independent of whether cpuGovStep/scmiFastSet
+            // is deferred (~80 ms). TSENS/tcap/stepDie already ran at 12 ms above.
         }
-        for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+        if (doDvfs) {
+            for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
             if (d == 0u && bgCapPerfKhz > 0u) {
                 const uint32_t bidx = scmiLevelAtMostKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, bgCapPerfKhz);
@@ -1244,6 +1244,7 @@ static void govTickOnce() {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (wantKhz + 500u) / 1000u, __ATOMIC_RELEASE);
                 }
+            }
             }
         }
     }
