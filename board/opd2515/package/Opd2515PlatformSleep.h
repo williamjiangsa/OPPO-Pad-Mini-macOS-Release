@@ -34,6 +34,9 @@ int opd2515_platform_sleep_enter(void);
 // finished every on() and is back in Awake. Safe to call unconditionally / when disarmed.
 void opd2515_platform_sleep_resume_done(void);
 
+// 1 if this cycle actually called patch 0048 opd2515_s2idle_enter().
+uint32_t opd2515_platform_sleep_did_freeze(void);
+
 // 1 when boot-arg opd-ss3-en=1, i.e. the PSCI idle mode is raised to SS3 (0x0200b354)
 // for the duration of the sleep window. Default 0 = park + poll at the existing mode.
 uint32_t opd2515_platform_sleep_ss3_enabled(void);

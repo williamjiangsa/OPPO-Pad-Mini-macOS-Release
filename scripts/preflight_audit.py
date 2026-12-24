@@ -81,6 +81,11 @@ CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
+AGX_EXIT_RECLAIM_HOST_TEST_CPP = ROOT / "board/opd2515/agx_exit_reclaim_host_test.cpp"
+WIFI_ROAM_HOST_TEST_CPP = ROOT / "board/opd2515/wifi_roam_host_test.cpp"
+USB_ROLE_HOST_TEST_CPP = ROOT / "board/opd2515/usb_role_host_test.cpp"
+STYLUS_LIFT_HOST_TEST_CPP = ROOT / "board/opd2515/stylus_lift_host_test.cpp"
+AGX_BO_HIST_HOST_TEST_CPP = ROOT / "board/opd2515/agx_bo_hist_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
@@ -639,6 +644,11 @@ def gate_c_host_unit_test(
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
+        ("agx_exit_reclaim_host_test", AGX_EXIT_RECLAIM_HOST_TEST_CPP),
+        ("wifi_roam_host_test", WIFI_ROAM_HOST_TEST_CPP),
+        ("usb_role_host_test", USB_ROLE_HOST_TEST_CPP),
+        ("stylus_lift_host_test", STYLUS_LIFT_HOST_TEST_CPP),
+        ("agx_bo_hist_host_test", AGX_BO_HIST_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)

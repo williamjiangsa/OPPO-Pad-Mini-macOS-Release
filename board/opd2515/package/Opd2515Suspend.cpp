@@ -18,6 +18,9 @@
 #include "Opd2515S2idleProto.h"
 #include "Opd2515NetProto.h"
 #include "Opd2515PlatformSleep.h"
+#include "Opd2515PeriphSleep.h"
+#include "Opd2515PeriphSleepProto.h"
+#include "Opd2515Usb.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -39,6 +42,7 @@ uint32_t sm8845_usbcon_s2idle_busy(void);
 
 using namespace opd2515_suspend;
 using namespace opd2515_s2i;
+using namespace opd2515_periph_sleep;
 
 namespace {
 
@@ -84,6 +88,7 @@ int conOff(void *) {
     const int started = opd2515_net_sus::beginOff(gConSus);
     if (started < 0) return started;
     sm8845_usbcon_set_s2idle(1);
+    opd2515_usb_on_usbcon_s2idle(1);
     (void)opd2515_net_sus::drainTick(gConSus, 0u, 0u);
     (void)opd2515_net_sus::markGated(gConSus);
     sm8845_usbcon_printf("[usbcon] s2idle OFF (poll %s)\r\n",
@@ -96,8 +101,30 @@ int conOn(void *) {
     if (need == 0) return 0;
     sm8845_usbcon_set_s2idle(0);
     opd2515_net_sus::finishOn(gConSus);
+    opd2515_usb_on_usbcon_s2idle(0);
     sm8845_usbcon_printf("[usbcon] s2idle ON (4ms poll restored)\r\n");
     return 0;
+}
+
+int periphPrepare(void *) {
+    return opd2515_periph_sleep_prepare();
+}
+int periphOff(void *) {
+    return opd2515_periph_sleep_off();
+}
+int periphOn(void *) {
+    return opd2515_periph_sleep_on();
+}
+
+void registerPeriphContract() {
+    static volatile uint32_t sReg = 0u;
+    if (__atomic_exchange_n(&sReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    static const Opd2515PowerDriver kDrv = {
+        "periph", kOpdPrioAudio, 1u, periphPrepare, periphOff, periphOn, nullptr
+    };
+    const int rc = opd2515_power_register(&kDrv);
+    sm8845_usbcon_printf("[periph] power contract register rc=%d (prio=%u, default OFF)\r\n",
+                         rc, kOpdPrioAudio);
 }
 
 void registerConsoleContract() {
@@ -345,6 +372,7 @@ extern "C" void opd2515_suspend_init(void) {
                              __atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE));
         opd2515_platform_sleep_init();
         registerConsoleContract();
+        registerPeriphContract();
     }
     if (!gWork) gWork = thread_call_allocate(onWork, nullptr);
     if (gWork) {
@@ -403,6 +431,49 @@ extern "C" uint32_t opd2515_suspend_sleep_enabled(void) {
 
 extern "C" void opd2515_suspend_set_platform_live(uint32_t live) {
     __atomic_store_n(&gPlatformLive, live ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" uint32_t opd2515_suspend_platform_live(void) {
+    return __atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2515_periph_sleep_prepare(void) {
+    return 0;
+}
+
+extern "C" int opd2515_periph_sleep_off(void) {
+    const uint8_t armed = periphArmed(
+        static_cast<uint8_t>(__atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE) ? 1u : 0u));
+    if (!armed) return 0;
+    opd2515_wifi_s2idle_quiesce();
+    opd2515_bt_s2idle_set(1u);
+    opd2515_audio_s2idle_pause();
+    sm8845_usbcon_printf("[periph] s2idle OFF (wifi hold + bt rx pause + audio pump pause; no GRAPH_STOP)\r\n");
+    return 0;
+}
+
+extern "C" int opd2515_periph_sleep_on(void) {
+    const uint8_t armed = periphArmed(
+        static_cast<uint8_t>(__atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE) ? 1u : 0u));
+    const int froze = static_cast<int>(opd2515_platform_sleep_did_freeze());
+    opd2515_bt_s2idle_set(0u);
+    opd2515_audio_s2idle_resume(froze);
+    opd2515_wifi_s2idle_resume(froze);
+    if (armed) {
+        sm8845_usbcon_printf("[periph] s2idle ON (bt rx + wifi pace restored, froze=%d)\r\n", froze);
+    }
+    return 0;
+}
+
+extern "C" void opd2515_periph_sleep_resume_hooks(void) {
+    const uint8_t armed = periphArmed(
+        static_cast<uint8_t>(__atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE) ? 1u : 0u));
+    if (!armed) return;
+    opd2515_tfa_s2idle_resume();
+    sm8845_usbcon_printf("[periph] resume_done: TFA init+unmute (0x34=0x0210, 0x35=0x0211)\r\n");
 }
 
 extern "C" uint32_t opd2515_suspend_cancel_latched(void) {

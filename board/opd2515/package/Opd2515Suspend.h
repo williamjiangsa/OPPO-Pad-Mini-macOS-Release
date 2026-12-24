@@ -31,6 +31,7 @@ uint32_t opd2515_suspend_sleep_enabled(void);
 
 // Flip to 1 only from `s6 sleep on` (PWR-03). opd-sleep-en alone stays fake.
 void opd2515_suspend_set_platform_live(uint32_t live);
+uint32_t opd2515_suspend_platform_live(void);
 
 // Body of sequencer enterPlatformSleep: PlatformSleep → 0048 s2idle_enter.
 int opd2515_enter_platform_sleep(void);

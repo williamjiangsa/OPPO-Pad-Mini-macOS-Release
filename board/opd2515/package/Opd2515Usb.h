@@ -48,6 +48,12 @@ uint32_t opd2515_usb_get_vbus_ma(void);
 int      opd2515_usb_set_vbus_ma(uint32_t ma);
 void     opd2515_usb_format_status(char *buf, uint32_t bufSize);
 
+// 8e85e37b HostGate role resume (default ON). 0 = escape (bar role-leave; no
+// wake re-eval). PWR-05: called from usbcon s2idle off/on; enter host only after resume.
+uint32_t opd2515_usb_role_resume_enabled(void);
+int      opd2515_usb_role_resume_set_enabled(uint32_t on);
+void     opd2515_usb_on_usbcon_s2idle(int on);
+
 // Late-registered AppleUSBXHCI subclass hooks (Opd2515XhciHost.cpp).
 int      opd2515_xhci_enter(void);
 void     opd2515_xhci_leave(void);
