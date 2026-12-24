@@ -17,18 +17,35 @@ static int gFails = 0;
     } while (0)
 
 static void test_abi_layout() {
-    CHECK(OPD_TELEMETRY_ABI_VERSION == 1u, "abi version == 1");
-    CHECK(sizeof(Opd2515CoreTelemetryV1) == 296u, "core struct size == 296");
+    CHECK(OPD_TELEMETRY_ABI_VERSION == 2u, "abi version == 2");
+    CHECK(sizeof(Opd2515CoreTelemetryV1) == 1072u, "core struct size == 1072 (ABI v2)");
     CHECK(sizeof(Opd2515CoreTelemetryV1) % 8u == 0u, "core struct 8-byte aligned size");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, uptimeMs) == 8u, "uptimeMs offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, tsensDeciC) == 40u, "tsensDeciC offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, idleMode) == 140u, "idleMode offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, gpuUp) == 152u, "gpuUp offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, dpuDirectLive) == 168u, "dpuDirectLive offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, batValid) == 208u, "batValid offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, accelMmS2) == 240u, "accelMmS2 offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, smmuErrCount) == 256u, "smmuErrCount offset");
-    CHECK(offsetof(Opd2515CoreTelemetryV1, smmuCbFsr) == 268u, "smmuCbFsr offset");
+
+    // ABI v1 prefix (first 296 bytes) — layout frozen for companion tools on older builds.
+    CHECK(offsetof(Opd2515CoreTelemetryV1, uptimeMs) == 8u, "v1 uptimeMs offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, tsensDeciC) == 40u, "v1 tsensDeciC offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, idleMode) == 140u, "v1 idleMode offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, gpuUp) == 152u, "v1 gpuUp offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, dpuDirectLive) == 168u, "v1 dpuDirectLive offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, batValid) == 208u, "v1 batValid offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, accelMmS2) == 240u, "v1 accelMmS2 offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, smmuErrCount) == 256u, "v1 smmuErrCount offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, smmuCbFsr) == 268u, "v1 smmuCbFsr offset");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, cpuLevelCount) == 296u, "v2 cpuLevelCount append offset");
+
+    // ABI v2 CPU OPP residency histogram (appended after v1 prefix).
+    CHECK(offsetof(Opd2515CoreTelemetryV1, cpuResidencyMs) == 560u, "v2 cpuResidencyMs offset");
+    CHECK(sizeof(((Opd2515CoreTelemetryV1 *)nullptr)->cpuLevelCount) ==
+              OPD_CPU_OPP_DOMAINS * sizeof(uint8_t), "cpuLevelCount array bytes");
+    CHECK(sizeof(((Opd2515CoreTelemetryV1 *)nullptr)->cpuCurLevelIdx) ==
+              OPD_CPU_OPP_DOMAINS * sizeof(uint8_t), "cpuCurLevelIdx array bytes");
+    CHECK(sizeof(((Opd2515CoreTelemetryV1 *)nullptr)->cpuLevelKhz) ==
+              OPD_CPU_OPP_DOMAINS * OPD_CPU_OPP_LEVELS * sizeof(uint32_t),
+          "cpuLevelKhz array bytes");
+    CHECK(sizeof(((Opd2515CoreTelemetryV1 *)nullptr)->cpuResidencyMs) ==
+              OPD_CPU_OPP_DOMAINS * OPD_CPU_OPP_LEVELS * sizeof(uint64_t),
+          "cpuResidencyMs array bytes");
+
     CHECK(sizeof(Opd2515SubsysEntryV1) == 392u, "subsys entry size == 392");
     CHECK(sizeof(Opd2515SubsysSnapshotV1) == 24u + 32u * 392u, "snapshot size");
     CHECK(opd_smmu_led_cb_number(0) == 0 && opd_smmu_led_cb_number(6) == 79, "smmu led map");
