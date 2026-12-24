@@ -41,8 +41,8 @@ extern "C" {
 using namespace opd2515_power;
 static_assert(opd2515_lpm_bridge::kLpmConservativeProfile == kThermalProfileBalanced,
               "LPM conservative profile must stay ThermalProfile Balanced");
-
-extern struct sysctl_oid_list sysctl__kern_children;
+static_assert(OPD_CPU_OPP_DOMAINS == kScmiMaxDomains, "telemetry OPP domain count");
+static_assert(OPD_CPU_OPP_LEVELS == kScmiMaxLevels, "telemetry OPP level cap");
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
@@ -266,6 +266,25 @@ struct ScmiState {
 
 static ScmiState gScmi = {};
 
+// Per-domain per-level residency (ms of mach_absolute_time, not gov ticks).
+// Written only on the scmiFastSet switch path (governor thread or stage7 worker).
+static uint64_t gOppResidencyMs[kScmiMaxDomains][kScmiMaxLevels] = {};
+static uint64_t gOppLastMarkMs[kScmiMaxDomains] = {};
+static uint32_t gOppLastIdx[kScmiMaxDomains] = { ~0u, ~0u };
+
+__attribute__((noinline))
+static void oppHistOnSwitch(uint32_t d, uint32_t newIdx) {
+    if (d >= kScmiMaxDomains || newIdx >= kScmiMaxLevels) return;
+    const uint64_t now = nowMs();
+    const uint32_t prev = __atomic_load_n(&gOppLastIdx[d], __ATOMIC_RELAXED);
+    const uint64_t mark = __atomic_load_n(&gOppLastMarkMs[d], __ATOMIC_RELAXED);
+    if (prev < kScmiMaxLevels && mark != 0ULL && now >= mark) {
+        __atomic_fetch_add(&gOppResidencyMs[d][prev], now - mark, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&gOppLastIdx[d], newIdx, __ATOMIC_RELAXED);
+    __atomic_store_n(&gOppLastMarkMs[d], now, __ATOMIC_RELAXED);
+}
+
 static bool scmiEnsureMapped() {
     if (gScmi.mapped) return true;
     if (!gScmi.pdp0Va)   gScmi.pdp0Map  = mapDevicePage(kPdp0TxPhys, &gScmi.pdp0Va);
@@ -448,12 +467,16 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
     // Skip redundant FastChannel doorbell when the target equals the last issued value.
     // onepluspad-class skip: same OPP re-issue was the bulk of idle SCMI traffic.
     if (scmiFastSetShouldSkip(ds.curLevel, ds.curKhz, lvlVal, khz)) {
+        if (__atomic_load_n(&gOppLastMarkMs[d], __ATOMIC_RELAXED) == 0ULL) {
+            oppHistOnSwitch(d, idx);
+        }
         return true;
     }
     mmioWr32(base, chanOff, lvlVal);
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(base, dbOff, static_cast<uint32_t>(ds.fcSet.dbSet));
     __asm__ volatile("dsb sy" ::: "memory");
+    oppHistOnSwitch(d, idx);
     ds.curLevel = lvlVal;
     ds.curKhz   = khz;
     return true;
@@ -492,6 +515,10 @@ struct Stage7GovState {
     volatile uint32_t bgCapActive;      // atomic snapshot of bgCapSt.active for serial status
     volatile uint32_t bgCapTicks;       // atomic snapshot of bgCapSt.capTicks
     volatile uint32_t lastQosMask[kScmiMaxDomains];
+    volatile uint32_t idleBackoffOn;      // Hot-Toggle: 0=OFF (default, 12 ms DVFS), 1=idle DVFS skip
+    volatile uint32_t idleBackoffActive;  // 1 = last tick classified desktop-idle
+    volatile uint32_t forceDvfs;          // 1 = input wake demands an immediate DVFS tick
+    volatile uint64_t nextDvfsMs;         // earliest nowMs() for the next idle DVFS decision
     int32_t           lastIopmWarn;
 
     ThermalDomainCap       tcap[kScmiMaxDomains];
@@ -505,6 +532,7 @@ struct Stage7GovState {
 };
 
 static Stage7GovState gGov = {};
+static opd2515_lpm_bridge::LpmKernelState gLpmBridge = {};
 
 // ============================================================================
 // 3b. Stage 7B.4 DDR / LLCC BCM Voting (MC0 + SH0 via apps_rsc DRV2, DEFAULT OFF!)
@@ -684,6 +712,28 @@ static const char *thermalProfileName(uint8_t p) {
     return "bal";
 }
 
+static void applyThermalProfile(uint8_t p);
+
+// User-facing profile apply (sysctl thermal_profile + `thermal profile` serial).
+// LPM's own 0<->1 transition calls applyThermalProfile() directly so it does
+// not rewrite the restore snapshot via this path.
+static int applyUserThermalProfile(uint32_t p) {
+    if (p > kThermalProfileLegacy) return -1;
+    opd2515_lpm_bridge::LpmKernelState st = {};
+    st.lpmOn            = __atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE);
+    st.savedUserProfile = __atomic_load_n(&gLpmBridge.savedUserProfile, __ATOMIC_ACQUIRE);
+    st.savedValid       = __atomic_load_n(&gLpmBridge.savedValid, __ATOMIC_ACQUIRE);
+    const auto d = opd2515_lpm_bridge::lpmEvaluateUserProfileWrite(st, p);
+    opd2515_lpm_bridge::lpmCommitUserProfileWrite(&st, d);
+    if (d.updateSaved) {
+        __atomic_store_n(&gLpmBridge.savedUserProfile, st.savedUserProfile, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLpmBridge.savedValid, st.savedValid, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
+    applyThermalProfile(static_cast<uint8_t>(p));
+    return 0;
+}
+
 __attribute__((noinline))
 static void applyThermalProfile(uint8_t p) {
     if (p > kThermalProfileLegacy) p = kThermalProfileBalanced;
@@ -777,7 +827,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
 }
 
 __attribute__((noinline))
-static uint32_t govTickBgCap(bool uiActive) {
+static uint32_t govTickBgCap(bool uiActive, uint32_t dtMs) {
     const uint32_t q0 = opd2515_cluster_qos_mask(0);
     const uint32_t q1 = opd2515_cluster_qos_mask(1);
     __atomic_store_n(&gGov.lastQosMask[0], q0, __ATOMIC_RELEASE);
@@ -786,7 +836,7 @@ static uint32_t govTickBgCap(bool uiActive) {
     cfg.capKhz         = __atomic_load_n(&gGov.bgCapKhz, __ATOMIC_ACQUIRE);
     cfg.includeUtility = (__atomic_load_n(&gGov.bgCapIncludeUt, __ATOMIC_ACQUIRE) != 0u);
     const bool enabled = (__atomic_load_n(&gGov.bgCapOn, __ATOMIC_ACQUIRE) != 0u);
-    const uint32_t capKhz = bgCapStep(cfg, gGov.bgCapSt, q0, enabled, uiActive);
+    const uint32_t capKhz = bgCapStep(cfg, gGov.bgCapSt, q0, enabled, uiActive, dtMs);
     __atomic_store_n(&gGov.bgCapActive, gGov.bgCapSt.active ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.bgCapTicks, gGov.bgCapSt.capTicks, __ATOMIC_RELEASE);
     return capKhz;
@@ -948,6 +998,29 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// Hot-Toggle idle DVFS skip. Wait stays 12 ms whenever thermGovOn so TSENS/tcap/stepDie
+// keep their 8x12 ms = 96 ms windows. Only cpuGovStep/scmiFastSet is deferred to ~80 ms.
+static constexpr uint32_t kGovIdleBackoffMs = 80u;
+static constexpr int32_t  kGovIdleCoolMarginDeciC = 100; // 10 C below dieSoft
+
+__attribute__((noinline))
+static bool govDesktopIdle(uint64_t nowAbs, bool screenOff, bool inputActive, bool fastSwapActive,
+                           int32_t dieDeciC, int32_t dieSoftDeciC, bool bgCapChanged) {
+    if (bgCapChanged) return false;
+    if (dieDeciC <= kTsensInvalidDeciC) return false;
+    if (dieDeciC + kGovIdleCoolMarginDeciC >= dieSoftDeciC) return false;
+    if (inputActive || fastSwapActive) return false;
+    // swap_abs updates on every accepted swap, including 120 Hz vsync on an idle
+    // desktop, so it is not an activity bit. fast_swap_abs is the high-cadence
+    // UI signal (>= ~55 Hz streak). A stalled compositor (no swap for 250 ms)
+    // is extra-quiet and still idle.
+    const uint64_t swapAbs = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
+    if (!screenOff && swapAbs != 0ULL && absDeltaMs(nowAbs, swapAbs) >= 250ULL) {
+        return true;
+    }
+    return true;
+}
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();
@@ -955,6 +1028,13 @@ static void govTickOnce() {
     gGov.lastAbs = nowAbs;
     const uint64_t ms = nowMs();
     gGov.ticks++;
+    uint32_t dtMs = kCpuGovTickMs;
+    if (gGov.ticks > 1u) {
+        uint64_t spanNs = 0;
+        absolutetime_to_nanoseconds(spanAbs, &spanNs);
+        const uint64_t dms = spanNs / 1000000ULL;
+        if (dms > 0ULL && dms < 1000ULL) dtMs = static_cast<uint32_t>(dms);
+    }
 
     // 1. Sample per-CPU busy (per-mille) via recount_processor_usage helper: cpu0..5 -> dom0, cpu6..7 -> dom1
     uint32_t busiest[kScmiMaxDomains] = { 0u, 0u };
@@ -1109,7 +1189,30 @@ static void govTickOnce() {
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
-        const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
+        const bool backoffOn = (__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u);
+        const bool prevBgCap = backoffOn && (__atomic_load_n(&gGov.bgCapActive, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t bgCapPerfKhz = govTickBgCap(uiActive, dtMs);
+        bool doDvfs = true;
+        if (backoffOn) {
+            const bool bgCapChanged = prevBgCap != gGov.bgCapSt.active;
+            const bool desktopIdle = govDesktopIdle(nowAbs, off, inputActive, fastSwapActive,
+                                                    ts.overallMaxDeciC, pol.dieSoftDeciC, bgCapChanged);
+            const uint32_t forceDvfs = __atomic_exchange_n(&gGov.forceDvfs, 0u, __ATOMIC_ACQ_REL);
+            if (desktopIdle && forceDvfs == 0u) {
+                const uint64_t due = __atomic_load_n(&gGov.nextDvfsMs, __ATOMIC_ACQUIRE);
+                if (due != 0ULL && ms < due) doDvfs = false;
+            }
+            __atomic_store_n(&gGov.idleBackoffActive, desktopIdle ? 1u : 0u, __ATOMIC_RELEASE);
+            if (doDvfs) {
+                __atomic_store_n(&gGov.nextDvfsMs,
+                                 desktopIdle ? (ms + static_cast<uint64_t>(kGovIdleBackoffMs)) : 0ULL,
+                                 __ATOMIC_RELEASE);
+            }
+            if (!doDvfs) {
+                govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive);
+                return;
+            }
+        }
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
             if (d == 0u && bgCapPerfKhz > 0u) {
@@ -1156,6 +1259,10 @@ static volatile uint32_t gGovInShortSleep = 0u;
 static volatile uint64_t gGovLastInputWakeAbs = 0ULL;
 
 extern "C" void opd2515_gov_wake_on_input(uint64_t nowAbs) {
+    if (__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gGov.forceDvfs, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+    }
     if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGovInShortSleep, __ATOMIC_ACQUIRE) == 0u) {
@@ -1178,10 +1285,24 @@ static void govThreadMain(void *, wait_result_t) {
         if (opd2515_lpm_is_sleeping()) {
             IOSleep(250u);
         } else {
+            // Thermal sampling stays 12 ms (tcap hist / stepDie 96 ms windows). When
+            // idle-backoff is ON and thermGov is OFF, the wait may stretch to 80 ms
+            // because there is no predictive ceiling to feed. Input still thread_wakeup.
+            uint32_t waitMs = kCpuGovTickMs;
+            if (__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&gGov.idleBackoffActive, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) == 0u) {
+                waitMs = kGovIdleBackoffMs;
+            }
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
-            thread_block(THREAD_CONTINUE_NULL);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
+            const wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
+            if (wr == THREAD_AWAKENED &&
+                __atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u) {
+                __atomic_store_n(&gGov.forceDvfs, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+            }
         }
         if (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) == 0u) break;
         govTickOnce();
@@ -1361,10 +1482,13 @@ static void dumpFreq(bool showTable, bool showFc) {
     const uint32_t primeMhz = (gScmi.dom[1].curKhz + 500u) / 1000u;
     sm8845_usbcon_printf(
         "\r\n[freq] cpu_perf_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) cpu_prime_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) "
-        "gov=%u turbo=%u busy=%u%%/%u%%\r\n",
+        "gov=%u turbo=%u busy=%u%%/%u%% idle_backoff=%u(active=%u,period=%ums)\r\n",
         perfMhz,  gScmi.dom[0].curLevel, gScmi.dom[0].minLimit, gScmi.dom[0].maxLimit, gScmi.dom[0].attr.sustainedKhz / 1000u,
         primeMhz, gScmi.dom[1].curLevel, gScmi.dom[1].minLimit, gScmi.dom[1].maxLimit, gScmi.dom[1].attr.sustainedKhz / 1000u,
-        gGov.freqGovOn, gGov.turboOn, gGov.lastBusyPm[0] / 10u, gGov.lastBusyPm[1] / 10u);
+        gGov.freqGovOn, gGov.turboOn, gGov.lastBusyPm[0] / 10u, gGov.lastBusyPm[1] / 10u,
+        __atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gGov.idleBackoffActive, __ATOMIC_ACQUIRE),
+        kGovIdleBackoffMs);
 
     if (showTable) {
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
@@ -1897,14 +2021,11 @@ static int parseStage7Cmd(const char *line) {
         const char *p = line + 15;
         while (*p == ' ') p++;
         if (strcmp(p, "bal") == 0 || strcmp(p, "balanced") == 0 || strcmp(p, "0") == 0) {
-            __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-            applyThermalProfile(kThermalProfileBalanced);
+            (void)applyUserThermalProfile(kThermalProfileBalanced);
         } else if (strcmp(p, "perf") == 0 || strcmp(p, "performance") == 0 || strcmp(p, "1") == 0) {
-            __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-            applyThermalProfile(kThermalProfilePerf);
+            (void)applyUserThermalProfile(kThermalProfilePerf);
         } else if (strcmp(p, "legacy") == 0 || strcmp(p, "2") == 0) {
-            __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-            applyThermalProfile(kThermalProfileLegacy);
+            (void)applyUserThermalProfile(kThermalProfileLegacy);
         }
         const uint8_t cur = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
         const ThermalPolicyParams &pol = thermalPolicyParams(cur);
@@ -2169,6 +2290,24 @@ static int parseStage7Cmd(const char *line) {
                              gGov.cfg[0].nonTouchMaxUpStep);
         return 1;
     }
+    if (strncmp(line, "freq idle", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) {
+        const char *p = line + 9;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            __atomic_store_n(&gGov.idleBackoffOn, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&gGov.idleBackoffOn, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.idleBackoffActive, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.forceDvfs, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf(
+            "\r\n[freq] idle_backoff=%u(active=%u,period=%ums,default_off) sysctl=kern.opd2515.gov_idle_backoff\r\n",
+            __atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGov.idleBackoffActive, __ATOMIC_ACQUIRE),
+            kGovIdleBackoffMs);
+        return 1;
+    }
     if (strncmp(line, "freq bgcap", 10) == 0 && (line[10] == '\0' || line[10] == ' ')) {
         const char *p = line + 10;
         while (*p == ' ') p++;
@@ -2220,12 +2359,23 @@ static int parseStage7Cmd(const char *line) {
 }
 
 // ----------------------------------------------------------------------------
-// macOS Low Power Mode bridge: kern.opd2515.lpm (root RW, kRwIntRoot).
-// Attaches as a child of the existing HwMon `kern.opd2515` node. Does not
-// touch govThreadMain / govTickOnce thermal or frequency math.
+// macOS Low Power Mode bridge handler. Registration lives in Opd2515HwMon.cpp
+// (`regChild(..., kRwIntRoot)` -> kern.opd2515.lpm). Does not touch
+// govThreadMain / govTickOnce thermal or frequency math.
 // ----------------------------------------------------------------------------
-static opd2515_lpm_bridge::LpmKernelState gLpmBridge = {};
-static struct sysctl_oid gOidLpm = {};
+static int sysctlGovIdleBackoff(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE));
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gGov.idleBackoffOn, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    if (val == 0) {
+        __atomic_store_n(&gGov.idleBackoffActive, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.forceDvfs, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
 
 static int sysctlLpm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(__atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE));
@@ -2260,47 +2410,27 @@ static int sysctlLpm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 }
 
 __attribute__((noinline))
-static struct sysctl_oid_list *findOpd2515Children(void) {
-    struct sysctl_oid *oid = nullptr;
-    SLIST_FOREACH(oid, &sysctl__kern_children, oid_link) {
-        if (oid == nullptr || oid->oid_name == nullptr) continue;
-        if ((oid->oid_kind & CTLTYPE) != CTLTYPE_NODE) continue;
-        if (strcmp(oid->oid_name, "opd2515") != 0) continue;
-        return static_cast<struct sysctl_oid_list *>(oid->oid_arg1);
-    }
-    return nullptr;
-}
-
-static void registerLpmChild(struct sysctl_oid_list *parent) {
-    // Same kRwIntRoot / regChild pattern as Opd2515HwMon.cpp (root-only RW int).
-    const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    memset(&gOidLpm, 0, sizeof(gOidLpm));
-    gOidLpm.oid_parent  = parent;
-    gOidLpm.oid_number  = OID_AUTO;
-    gOidLpm.oid_kind    = kRwIntRoot;
-    gOidLpm.oid_name    = "lpm";
-    gOidLpm.oid_handler = sysctlLpm;
-    gOidLpm.oid_fmt     = "I";
-    gOidLpm.oid_descr   = "macOS Low Power Mode bridge (0=restore user profile, 1=Balanced)";
-    gOidLpm.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gOidLpm);
-}
-
-static void lpmSysctlRegisterThread(void *, wait_result_t) {
-    // thermal_power_init runs before hwmon_init; wait for kern.opd2515 parent.
-    // Do not create a second "opd2515" node (would shadow hwmon children).
-    for (uint32_t i = 0u; i < 50u; ++i) {
-        struct sysctl_oid_list *parent = findOpd2515Children();
-        if (parent != nullptr) {
-            registerLpmChild(parent);
-            sm8845_usbcon_printf("\r\n[lpm] sysctl kern.opd2515.lpm registered\r\n");
-            thread_terminate(current_thread());
-            return;
+static void fillCpuOppHist(uint8_t count[OPD_CPU_OPP_DOMAINS],
+                           uint8_t curIdx[OPD_CPU_OPP_DOMAINS],
+                           uint32_t khz[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS],
+                           uint64_t ms[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS]) {
+    const uint64_t now = nowMs();
+    for (uint32_t d = 0u; d < OPD_CPU_OPP_DOMAINS; ++d) {
+        uint32_t n = gScmi.dom[d].numLevels;
+        if (n > OPD_CPU_OPP_LEVELS) n = OPD_CPU_OPP_LEVELS;
+        const uint32_t idx = __atomic_load_n(&gOppLastIdx[d], __ATOMIC_RELAXED);
+        const uint64_t mark = __atomic_load_n(&gOppLastMarkMs[d], __ATOMIC_RELAXED);
+        if (count) count[d] = static_cast<uint8_t>(n);
+        if (curIdx) curIdx[d] = (idx < n) ? static_cast<uint8_t>(idx) : 0xFFu;
+        for (uint32_t i = 0u; i < OPD_CPU_OPP_LEVELS; ++i) {
+            uint64_t r = __atomic_load_n(&gOppResidencyMs[d][i], __ATOMIC_RELAXED);
+            if (i == idx && idx < n && mark != 0ULL && now >= mark) {
+                r += now - mark;
+            }
+            if (khz) khz[d][i] = (i < n) ? gScmi.dom[d].levels[i].khz : 0u;
+            if (ms)  ms[d][i]  = r;
         }
-        IOSleep(20u);
     }
-    sm8845_usbcon_printf("\r\n[lpm] sysctl kern.opd2515.lpm NOT registered (parent missing)\r\n");
-    thread_terminate(current_thread());
 }
 
 } // namespace
@@ -2333,10 +2463,7 @@ extern "C" uint32_t opd2515_thermal_get_profile_gen(void) {
 }
 
 extern "C" int opd2515_thermal_set_profile(uint32_t p) {
-    if (p > kThermalProfileLegacy) return -1;
-    __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
-    applyThermalProfile(static_cast<uint8_t>(p));
-    return 0;
+    return applyUserThermalProfile(p);
 }
 
 extern "C" uint32_t opd2515_ddr_get_auto(void) {
@@ -2421,6 +2548,24 @@ extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
     if (outDdrKbps)  *outDdrKbps  = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
 }
 
+extern "C" void opd2515_thermal_get_cpu_opp_hist(
+    uint8_t count[OPD_CPU_OPP_DOMAINS],
+    uint8_t curIdx[OPD_CPU_OPP_DOMAINS],
+    uint32_t khz[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS],
+    uint64_t ms[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS]) {
+    fillCpuOppHist(count, curIdx, khz, ms);
+}
+
+extern "C" int opd2515_thermal_sysctl_lpm(struct sysctl_oid *oid, void *arg1, int arg2,
+                                         struct sysctl_req *req) {
+    return sysctlLpm(oid, arg1, arg2, req);
+}
+
+extern "C" int opd2515_thermal_sysctl_gov_idle_backoff(struct sysctl_oid *oid, void *arg1, int arg2,
+                                                      struct sysctl_req *req) {
+    return sysctlGovIdleBackoff(oid, arg1, arg2, req);
+}
+
 extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     if (!arg) return 0;
     if (strcmp(arg, "pm status") == 0 || strcmp(arg, "pm") == 0) {
@@ -2496,12 +2641,6 @@ extern "C" void opd2515_thermal_power_init(void) {
     gTsens.cachedGpuDeciC = kTsensInvalidDeciC;
     gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
     sm8845_usbcon_register_cmd(parseStage7Cmd);
-    {
-        thread_t th = nullptr;
-        if (kernel_thread_start(lpmSysctlRegisterThread, nullptr, &th) == KERN_SUCCESS) {
-            thread_deallocate(th);
-        }
-    }
 
     uint32_t s7 = 2u; // default = former opd-stage7=2 (gov + DCVS + IFPC + C4/CL5)
     uint32_t s7off = 0u, rel = 0u, cl5off = 0u;
