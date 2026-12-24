@@ -321,6 +321,7 @@ void onConnectDone(int result) {
         gNet.linkSuppressed = false;
         if (!gNet.power) {
             gNet.power = true;
+            opd2515_wifi_set_radio_off(false);
             postEvent(kEvPowerChanged, nullptr, 0u);
         }
     }
@@ -655,6 +656,10 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             sm8845_usbcon_printf("[wifi-net] airportd SET power=%u (was %u, in=[%u,%u,%u])\r\n",
                                  next ? 1u : 0u, gNet.power ? 1u : 0u, in[0], in[1], in[2]);
             gNet.power = next;
+            // T1: the driver had no way to observe the macOS Wi-Fi switch, so the service
+            // loop kept polling at ~125 Hz with the radio logically off. Mirror it before
+            // tearing the link down so the loop can enter its idle backoff.
+            opd2515_wifi_set_radio_off(!next);
             if (!next) disconnectUser();
             else gNet.linkSuppressed = false;
             opd2515_wifi_awdl_radio_power(next ? 1 : 0);

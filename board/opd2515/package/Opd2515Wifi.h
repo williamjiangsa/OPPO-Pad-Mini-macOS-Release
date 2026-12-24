@@ -126,6 +126,12 @@ uint32_t opd2515_wifi_get_queued_join_gen(void);
 uint32_t opd2515_wifi_get_done_join_gen(void);
 void opd2515_wifi_req_disconnect(void);
 bool opd2515_wifi_teardown_pending(void);
+// macOS Wi-Fi power switch mirror (airportd APPLE80211_IOC_POWER). The service loop only
+// backs off while the radio is off or the STA is down; setting it also wakes the loop.
+void opd2515_wifi_set_radio_off(bool off);
+bool opd2515_wifi_get_radio_off(void);
+// Cut a pending idle backoff short so queued work is serviced with no added latency.
+void opd2515_wifi_wake_service_loop(void);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
 void opd2515_wifi_run_cmd(const char *subcmd);
 void opd2515_wifi_reset_state(void);
@@ -136,3 +142,147 @@ void opd2515_wifi_format_diag(char *buf, uint32_t bufCap);
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+// ---------------------------------------------------------------------------
+// WCN7750 service-loop idle pacing (T1).
+//
+// Zero kernel dependency on purpose: the production loop in Opd2515Wifi.cpp and the host
+// suite in tests/wifi_host_test.cpp compile this exact code (AGENTS.md "real shared-source
+// host unit test").
+//
+// Problem it fixes: the loop's sleep floor was a hard-coded 8 ms, so with the STA down - or
+// with Wi-Fi switched off in macOS, which the driver could not even observe - it still woke
+// ~125 times a second forever, each tick running wmiDrainEvents(16) plus two REO ring polls.
+//
+// Invariants that must survive the backoff (L-07 WCN7750 multi-VDEV "pause during scan +
+// zero-silent resume"): the scan window, an active AWDL/AirDrop session and the
+// OPD_STA_AUTH..OPD_STA_UP handshake window all keep the original 1 ms cadence, and so does
+// any iteration with host-queued work pending. Everything the loop times out on
+// (scanDeadlineMs, stateDeadlineMs, nextRecovery, the AWDL worker ticks) is already keyed
+// off absolute wifiNowMs() values, so a longer tick delays detection but never changes a
+// deadline.
+namespace opd2515_wifi_pace {
+
+enum : uint32_t {
+    kPaceHotMs        = 1u,    // scan / AWDL / handshake / queued work: never back off
+    kPaceUpMidMs      = 4u,    // associated, 100..999 ms since last en0 frame
+    kPaceUpSlowMs     = 8u,    // associated, idle >= 1 s
+    kPaceLegacyIdleMs = 8u,    // escape hatch: pre-T1 behaviour
+    kPaceIdleShortMs  = 200u,
+    kPaceIdleMidMs    = 500u,
+    kPaceIdleLongMs   = 1000u, // hard ceiling: bounds fault-detection latency
+};
+
+// How long the loop must sit continuously in the idle condition before each deeper step.
+enum : uint64_t {
+    kIdleRampMidMs  = 2000u,
+    kIdleRampLongMs = 10000u,
+};
+
+// Cadence for asking the firmware for a fresh report of the associated BSS.
+enum : uint64_t { kRssiRefreshIntervalMs = 5000u };
+
+// One counter slot per decision branch: every tick is attributed, so a silent regression in
+// the pacing cannot hide (AGENTS.md zero-silence).
+enum PaceReason : uint32_t {
+    kPaceScanActive = 0u,
+    kPaceAwdlActive,
+    kPaceJoining,
+    kPacePendingWork,
+    kPaceConnected,
+    kPaceIdleBackoff,
+    kPaceBackoffDisabled,
+    kPaceReasonCount,
+};
+
+struct PaceInputs {
+    bool     scanActive;      // gWifi.scanActive
+    bool     awdlEnabled;     // gWifi.awdlEnabled
+    bool     joining;         // OPD_STA_AUTH <= staState < OPD_STA_UP
+    bool     connected;       // staState == OPD_STA_UP
+    bool     radioOff;        // macOS turned Wi-Fi off (airportd SET POWER 0)
+    bool     pendingWork;     // any pend* request queued by another thread
+    bool     backoffEnabled;  // runtime escape hatch (`s6 wifi pace off`)
+    uint64_t linkIdleMs;      // ms since the last en0 frame, associated only
+    uint64_t quietMs;         // ms spent continuously in the idle condition
+};
+
+struct PaceDecision {
+    uint32_t sleepMs;
+    uint32_t reason;        // PaceReason
+    bool     interruptible; // true: wait on the wake event so a producer can cut it short
+};
+
+// The associated ramp, unchanged from the pre-T1 loop.
+inline uint32_t paceConnectedMs(uint64_t linkIdleMs)
+{
+    return (linkIdleMs < 100u)  ? kPaceHotMs
+         : (linkIdleMs < 1000u) ? kPaceUpMidMs
+                                : kPaceUpSlowMs;
+}
+
+inline PaceDecision paceServiceLoop(const PaceInputs &in)
+{
+    // Escape hatch first, so `s6 wifi pace off` is an exact rollback to the pre-T1 cadence -
+    // radioOff and pendingWork, both introduced by T1, are ignored in this mode. Every tick
+    // lands on one reason slot so the rollback itself stays observable.
+    if (!in.backoffEnabled) {
+        const uint32_t ms = (in.scanActive || in.awdlEnabled || in.joining) ? kPaceHotMs
+                          : in.connected ? paceConnectedMs(in.linkIdleMs)
+                                         : kPaceLegacyIdleMs;
+        return PaceDecision{ ms, kPaceBackoffDisabled, false };
+    }
+
+    if (in.scanActive)  return PaceDecision{ kPaceHotMs, kPaceScanActive,  false };
+    if (in.awdlEnabled) return PaceDecision{ kPaceHotMs, kPaceAwdlActive,  false };
+    if (in.joining)     return PaceDecision{ kPaceHotMs, kPaceJoining,     false };
+    if (in.pendingWork) return PaceDecision{ kPaceHotMs, kPacePendingWork, false };
+
+    if (in.connected && !in.radioOff) {
+        return PaceDecision{ paceConnectedMs(in.linkIdleMs), kPaceConnected, false };
+    }
+
+    // Radio off or STA down with nothing queued: the ~125 Hz burner.
+    const uint32_t ms = (in.quietMs < kIdleRampMidMs)  ? kPaceIdleShortMs
+                      : (in.quietMs < kIdleRampLongMs) ? kPaceIdleMidMs
+                                                       : kPaceIdleLongMs;
+    return PaceDecision{ ms, kPaceIdleBackoff, true };
+}
+
+// True when the decision above is the long idle backoff, i.e. the loop is about to stop
+// being a constant wakeup source. Kept separate so both the driver and the tests classify
+// a tick the same way.
+inline bool paceIsIdleBackoff(const PaceDecision &d)
+{
+    return d.reason == kPaceIdleBackoff;
+}
+
+// Why the associated-BSS report is (or is not) requested this tick. Each value maps to its
+// own counter in the driver.
+enum RssiRefreshVerdict : uint32_t {
+    kRssiSkipNotAssociated = 0u,
+    kRssiSkipRateLimited,     // a request already went out < kRssiRefreshIntervalMs ago
+    kRssiSkipBeaconsFresh,    // the firmware is still forwarding the AP's beacons
+    kRssiRequest,
+    kRssiVerdictCount,
+};
+
+// `lastReqMs` / `lastRssiMs` are 0 when the event has never happened. Only a connected STA
+// whose beacon-derived RSSI has gone stale triggers a request, so a link that still sees
+// its AP's beacons costs zero extra firmware traffic.
+inline uint32_t paceRssiRefreshVerdict(bool connected, uint64_t nowMs,
+                                       uint64_t lastReqMs, uint64_t lastRssiMs)
+{
+    if (!connected) return kRssiSkipNotAssociated;
+    if (lastReqMs != 0u && nowMs >= lastReqMs && (nowMs - lastReqMs) < kRssiRefreshIntervalMs) {
+        return kRssiSkipRateLimited;
+    }
+    if (lastRssiMs != 0u && nowMs >= lastRssiMs && (nowMs - lastRssiMs) < kRssiRefreshIntervalMs) {
+        return kRssiSkipBeaconsFresh;
+    }
+    return kRssiRequest;
+}
+
+} // namespace opd2515_wifi_pace
+#endif // __cplusplus

@@ -21,6 +21,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <string.h>
@@ -557,6 +558,27 @@ struct WifiCtrlState {
         uint64_t lastUsedMs;
     };
     AwdlHwPeer        awdlHwPeers[kAwdlHwMaxPeers] = {};
+    // ---- T1 service-loop idle pacing ----
+    // paceWakeEvt is only ever used as an event_t cookie for assert_wait_timeout/thread_wakeup.
+    uint32_t          paceWakeEvt = 0u;
+    volatile bool     paceWaiting = false;      // worker is parked in the interruptible wait
+    volatile bool     paceWakePending = false;  // producer poked us; closes the lost-wakeup window
+    volatile bool     paceBackoffEnabled = true; // `s6 wifi pace off` restores the 8 ms floor
+    volatile bool     radioOff = false;         // mirrors airportd's APPLE80211_IOC_POWER
+    uint64_t          paceQuietSinceMs = 0u;    // when the idle condition started (0 = not idle)
+    uint32_t          paceTicks[opd2515_wifi_pace::kPaceReasonCount] = {};
+    uint32_t          paceWakeSignals = 0u;     // thread_wakeup() actually issued
+    uint32_t          paceWakeNoWaiter = 0u;    // poke arrived while the worker was running
+    uint32_t          paceWakeFast = 0u;        // wait aborted by the post-arm re-check
+    uint64_t          paceSleptMs = 0u;         // total ms spent in the idle backoff
+    // ---- T1/T2 associated-BSS RSSI refresh ----
+    uint64_t          rssiReqLastMs = 0u;
+    uint64_t          connRssiLastMs = 0u;      // last beacon/probe-resp RSSI of the joined BSS
+    uint32_t          connRssiBeaconUpdates = 0u;
+    uint32_t          rssiReqOk = 0u;
+    uint32_t          rssiReqFail = 0u;
+    uint32_t          rssiSkip[opd2515_wifi_pace::kRssiVerdictCount] = {};
+
     // Queued requests from Opd2515WifiAwdl.cpp (protected by gWifi.lock)
     bool              pendAwdlCfg = false;
     int               pendAwdlCfgEn = 0;
@@ -693,6 +715,64 @@ bool validTxTail(const SrngRing &r, uint32_t tail) {
 void wifiEnsureLocks() {
     if (!gWifi.lock) gWifi.lock = IOLockAlloc();
     if (!gWifi.txLock) gWifi.txLock = IOLockAlloc();
+}
+
+// ---- T1 service-loop idle pacing: interruptible wait + producer wakeup ----
+// The worker thread owns no interrupt source (the WCN7750 path here is pure polling), so the
+// only events that need sub-second attention while the radio is idle are host-queued
+// requests. Producers therefore poke paceWakePending and, if the worker is parked, issue a
+// thread_wakeup so a macOS Wi-Fi power-on / scan / join is serviced with no added latency
+// instead of waiting out the current 200..1000 ms tick.
+void wifiWakeServiceLoop() {
+    __atomic_store_n(&gWifi.paceWakePending, true, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&gWifi.paceWaiting, __ATOMIC_ACQUIRE)) {
+        // Worker is mid-iteration: it re-reads the flag before arming the next wait.
+        gWifi.paceWakeNoWaiter++;
+        return;
+    }
+    gWifi.paceWakeSignals++;
+    thread_wakeup(reinterpret_cast<event_t>(&gWifi.paceWakeEvt));
+}
+
+// `interruptible` is only set for the long idle backoff; the 1/4/8 ms hot cadences keep the
+// original IOSleep so the scan / AWDL / handshake / associated paths are bit-for-bit
+// unchanged.
+void wifiPaceWait(uint32_t ms, bool interruptible) {
+    if (!interruptible) {
+        IOSleep(ms);
+        return;
+    }
+    __atomic_store_n(&gWifi.paceWaiting, true, __ATOMIC_RELEASE);
+    assert_wait_timeout(reinterpret_cast<event_t>(&gWifi.paceWakeEvt), THREAD_UNINT, ms, NSEC_PER_MSEC);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    // Re-check after arming: a producer that set paceWakePending between the pending-work
+    // scan and assert_wait_timeout() would otherwise be lost for a whole tick.
+    if (__atomic_exchange_n(&gWifi.paceWakePending, false, __ATOMIC_ACQ_REL)) {
+        (void)clear_wait(current_thread(), THREAD_AWAKENED);
+        __atomic_store_n(&gWifi.paceWaiting, false, __ATOMIC_RELEASE);
+        gWifi.paceWakeFast++;
+        return;
+    }
+    (void)thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&gWifi.paceWaiting, false, __ATOMIC_RELEASE);
+    gWifi.paceSleptMs += ms;
+}
+
+// Any request another thread can queue onto the worker. Checked every iteration so the loop
+// cannot park while work is already waiting, independently of the wakeup path.
+bool wifiHasPendingWork() {
+    if (__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_load_n(&gWifi.pendAbortScan, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_load_n(&gWifi.pendDbglogOff, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u) return true;
+    if (__atomic_load_n(&gWifi.pendAwdlOp, __ATOMIC_ACQUIRE) != WifiCtrlState::kAwdlOpNone) return true;
+    if (__atomic_load_n(&gWifi.pendAwdlSleep, __ATOMIC_ACQUIRE)) return true;
+    bool locked = false;
+    if (gWifi.lock) { IOLockLock(gWifi.lock); locked = true; }
+    const bool pend = gWifi.pendScan.pending || gWifi.pendConn.pending ||
+                      gWifi.pendAwdlCfg || gWifi.pendAwdlMacChange;
+    if (locked) IOLockUnlock(gWifi.lock);
+    return pend;
 }
 
 // ---- BAR mapping ----
@@ -1894,6 +1974,10 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     }
     if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
         gWifi.connRssiDbm = rssi;
+        // Proves whether the firmware still forwards the joined AP's beacons while
+        // associated; wifiTickRssiRefresh() only pokes the firmware when this goes stale.
+        gWifi.connRssiLastMs = nowMs;
+        gWifi.connRssiBeaconUpdates++;
     }
     if (gWifi.lock) IOLockUnlock(gWifi.lock);
 }
@@ -5319,6 +5403,39 @@ void recoverWifi() {
 }
 
 // ---- Main Wi-Fi background worker thread ----
+// T1/T2 tail: refresh the associated BSS's signal from the firmware.
+//
+// gWifi.connRssiDbm has exactly two writers - the scan-cache entry picked at join time
+// (wifiJoinSelectBss) and MGMT_RX beacons/probe responses of the joined BSS
+// (parseMgmtRxEvent). If the firmware stops forwarding the AP's beacons while associated,
+// the second writer goes quiet and the reported RSSI freezes at the pre-join sample, which
+// is what the Apple80211 kRssi GET and the link-quality metric both read.
+//
+// connRssiLastMs/connRssiBeaconUpdates make that observable first (read-only-first,
+// AGENTS.md rule 2): if beacons keep arriving the counter climbs and no request is ever
+// sent. Only once the beacon RSSI is >= 5 s stale do we issue WMI_REQUEST_STATS - the same
+// verified command `s6 wifi stats` already uses - at most once per 5 s.
+void wifiTickRssiRefresh(uint64_t nowMs) {
+    const bool connected = (gWifi.staState == OPD_STA_UP);
+    const uint32_t verdict = opd2515_wifi_pace::paceRssiRefreshVerdict(
+        connected, nowMs, gWifi.rssiReqLastMs, gWifi.connRssiLastMs);
+    if (verdict != opd2515_wifi_pace::kRssiRequest) {
+        if (verdict < opd2515_wifi_pace::kRssiVerdictCount) gWifi.rssiSkip[verdict]++;
+        return;
+    }
+    gWifi.rssiReqLastMs = nowMs;
+    uint8_t buf[0x18];
+    // 0x08 = VDEV stats (carries the associated vdev's beacon SNR), 0x04 = PDEV (noise floor).
+    const uint32_t len = buildWmiRequestStatsCmd(buf, 0x0cu, 0u, gWifi.vdevPdevId);
+    if (wmiSendCmd(kWmiCmdRequestStats, buf, len)) {
+        gWifi.rssiReqOk++;
+    } else {
+        gWifi.rssiReqFail++;
+        sm8845_usbcon_printf("[wifi] beacon-RSSI refresh: WMI_REQUEST_STATS send FAILED (n=%u)\r\n",
+                             gWifi.rssiReqFail);
+    }
+}
+
 void wifiWorkerLoop(void *, wait_result_t) {
     wifiEnsureLocks();
     sm8845_usbcon_printf("[wifi] worker thread started: bringing up WCN7750 SNOC + DP + en0...\r\n");
@@ -5471,16 +5588,42 @@ void wifiWorkerLoop(void *, wait_result_t) {
 
         if ((rxBatch > 0u || wmiBatch > 0u) && ++busyBatches < 32u) continue;
         busyBatches = 0u;
-        uint32_t sleepMs = 8u;
-        if (gWifi.scanActive || gWifi.awdlEnabled ||
-            (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP)) {
-            sleepMs = 1u;
-        } else if (gWifi.staState == OPD_STA_UP) {
-            uint64_t idleMs = (gWifi.en0LastDataMs != 0u && nowMs >= gWifi.en0LastDataMs)
-                            ? (nowMs - gWifi.en0LastDataMs) : 10000ULL;
-            sleepMs = (idleMs < 100u) ? 1u : (idleMs < 1000u) ? 4u : 8u;
+
+        // Ask the firmware for a fresh report of the associated BSS once the beacon-derived
+        // RSSI has gone stale, so the link-quality metric (Opd2515LinkQuality.h) and
+        // Apple80211 RSSI stop reflecting the pre-join scan sample. Rides this tick - no
+        // extra thread - and costs nothing while the AP's beacons keep arriving.
+        wifiTickRssiRefresh(nowMs);
+
+        // Clear the wake latch BEFORE sampling the pend* flags: anything a producer queues
+        // from here on either shows up in wifiHasPendingWork() below or re-sets the latch,
+        // which wifiPaceWait() re-checks after arming.
+        __atomic_store_n(&gWifi.paceWakePending, false, __ATOMIC_RELEASE);
+
+        opd2515_wifi_pace::PaceInputs pin = {};
+        pin.scanActive     = gWifi.scanActive;
+        pin.awdlEnabled    = gWifi.awdlEnabled;
+        pin.joining        = (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP);
+        pin.connected      = (gWifi.staState == OPD_STA_UP);
+        pin.radioOff       = __atomic_load_n(&gWifi.radioOff, __ATOMIC_ACQUIRE);
+        pin.pendingWork    = wifiHasPendingWork();
+        pin.backoffEnabled = __atomic_load_n(&gWifi.paceBackoffEnabled, __ATOMIC_ACQUIRE);
+        pin.linkIdleMs     = (gWifi.en0LastDataMs != 0u && nowMs >= gWifi.en0LastDataMs)
+                           ? (nowMs - gWifi.en0LastDataMs) : 10000ULL;
+
+        const bool idleNow = !pin.scanActive && !pin.awdlEnabled && !pin.joining &&
+                             !pin.pendingWork && (pin.radioOff || !pin.connected);
+        if (!idleNow) {
+            gWifi.paceQuietSinceMs = 0u;
+        } else if (gWifi.paceQuietSinceMs == 0u) {
+            gWifi.paceQuietSinceMs = nowMs;
         }
-        IOSleep(sleepMs);
+        pin.quietMs = (gWifi.paceQuietSinceMs != 0u && nowMs >= gWifi.paceQuietSinceMs)
+                    ? (nowMs - gWifi.paceQuietSinceMs) : 0ULL;
+
+        const opd2515_wifi_pace::PaceDecision pace = opd2515_wifi_pace::paceServiceLoop(pin);
+        if (pace.reason < opd2515_wifi_pace::kPaceReasonCount) gWifi.paceTicks[pace.reason]++;
+        wifiPaceWait(pace.sleepMs, pace.interruptible);
     }
 }
 
@@ -5642,6 +5785,7 @@ extern "C" int opd2515_wifi_req_scan_multi(const uint8_t (*ssids)[32], const uin
     }
     gWifi.pendScan.pending = true;
     IOLockUnlock(gWifi.lock);
+    wifiWakeServiceLoop();
     return 0;
 }
 
@@ -5681,6 +5825,7 @@ extern "C" void opd2515_wifi_forget_scan_coverage(void) {
 extern "C" void opd2515_wifi_req_abort_scan(void) {
     opd2515_wifi_forget_scan_coverage();
     __atomic_store_n(&gWifi.pendAbortScan, true, __ATOMIC_RELEASE);
+    wifiWakeServiceLoop();
 }
 
 extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid,
@@ -5711,6 +5856,7 @@ extern "C" int opd2515_wifi_req_connect_ex(const uint8_t *ssid, uint8_t ssidLen,
     gWifi.pendConn.pending = true;
     __atomic_store_n(&gWifi.queuedConnGen, gen, __ATOMIC_RELEASE);
     IOLockUnlock(gWifi.lock);
+    wifiWakeServiceLoop();
     return 0;
 }
 
@@ -5737,10 +5883,28 @@ extern "C" int opd2515_wifi_req_connect(const uint8_t *ssid, uint8_t ssidLen, co
 
 extern "C" void opd2515_wifi_req_disconnect(void) {
     __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
+    wifiWakeServiceLoop();
 }
 
 extern "C" bool opd2515_wifi_teardown_pending(void) {
     return __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2515_wifi_set_radio_off(bool off) {
+    const bool was = __atomic_exchange_n(&gWifi.radioOff, off, __ATOMIC_ACQ_REL);
+    if (was == off) return;
+    sm8845_usbcon_printf("[wifi] radio %s (service loop %s idle backoff)\r\n",
+                         off ? "OFF" : "ON", off ? "may enter" : "leaves");
+    // Leaving radio-off must not wait out the current 200..1000 ms tick.
+    if (!off) wifiWakeServiceLoop();
+}
+
+extern "C" bool opd2515_wifi_get_radio_off(void) {
+    return __atomic_load_n(&gWifi.radioOff, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2515_wifi_wake_service_loop(void) {
+    wifiWakeServiceLoop();
 }
 
 extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
@@ -6215,6 +6379,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         gWifi.pendAwdlArg0 = arg0;
         gWifi.pendAwdlArg1 = arg1;
         __atomic_store_n(&gWifi.pendAwdlOp, op, __ATOMIC_RELEASE);
+        wifiWakeServiceLoop();
         for (uint32_t ms = 0; ms < 1500u; ms += 10u) {
             if (__atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
             IOSleep(10);
@@ -6254,6 +6419,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         if (strcmp(subcmd, "ps on") == 0) {
             __atomic_store_n(&gWifi.staPsAutoEnable, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gWifi.pendStaPsOp, 2u, __ATOMIC_RELEASE);
+            wifiWakeServiceLoop();
             for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
                 IOSleep(4);
             }
@@ -6262,6 +6428,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         } else if (strcmp(subcmd, "ps off") == 0) {
             __atomic_store_n(&gWifi.staPsAutoEnable, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gWifi.pendStaPsOp, 1u, __ATOMIC_RELEASE);
+            wifiWakeServiceLoop();
             for (uint32_t ms = 0u; ms < 120u && __atomic_load_n(&gWifi.pendStaPsOp, __ATOMIC_ACQUIRE) != 0u; ms += 4u) {
                 IOSleep(4);
             }
@@ -6273,6 +6440,36 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             sm8845_usbcon_printf("[wifi] STA powersave=%s auto=%u (usage: s6 wifi ps on|off)\r\n",
                                  en ? "on" : "off", au ? 1u : 0u);
         }
+        return true;
+    }
+    if (strcmp(subcmd, "pace") == 0 || strncmp(subcmd, "pace ", 5) == 0) {
+        const char *arg = (subcmd[4] == ' ') ? subcmd + 5 : "";
+        if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
+            const bool on = (arg[1] == 'n');
+            __atomic_store_n(&gWifi.paceBackoffEnabled, on, __ATOMIC_RELEASE);
+            gWifi.paceQuietSinceMs = 0u;
+            wifiWakeServiceLoop();
+            sm8845_usbcon_printf("[wifi] service-loop idle backoff %s\r\n", on ? "ENABLED" : "DISABLED (8 ms floor)");
+        }
+        using namespace opd2515_wifi_pace;
+        sm8845_usbcon_printf(
+            "[wifi] pace: backoff=%u radioOff=%u ticks(scan=%u awdl=%u join=%u pend=%u up=%u idle=%u legacy=%u) "
+            "wake(sig=%u noWaiter=%u fast=%u) sleptMs=%llu (usage: s6 wifi pace on|off)\r\n",
+            __atomic_load_n(&gWifi.paceBackoffEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u,
+            __atomic_load_n(&gWifi.radioOff, __ATOMIC_ACQUIRE) ? 1u : 0u,
+            gWifi.paceTicks[kPaceScanActive], gWifi.paceTicks[kPaceAwdlActive],
+            gWifi.paceTicks[kPaceJoining], gWifi.paceTicks[kPacePendingWork],
+            gWifi.paceTicks[kPaceConnected], gWifi.paceTicks[kPaceIdleBackoff],
+            gWifi.paceTicks[kPaceBackoffDisabled],
+            gWifi.paceWakeSignals, gWifi.paceWakeNoWaiter, gWifi.paceWakeFast,
+            (unsigned long long)gWifi.paceSleptMs);
+        sm8845_usbcon_printf(
+            "[wifi] rssi-refresh: beaconUpd=%u lastBeaconMs=%llu reqOk=%u reqFail=%u "
+            "skip(notUp=%u rate=%u fresh=%u)\r\n",
+            gWifi.connRssiBeaconUpdates, (unsigned long long)gWifi.connRssiLastMs,
+            gWifi.rssiReqOk, gWifi.rssiReqFail,
+            gWifi.rssiSkip[kRssiSkipNotAssociated], gWifi.rssiSkip[kRssiSkipRateLimited],
+            gWifi.rssiSkip[kRssiSkipBeaconsFresh]);
         return true;
     }
     if (strncmp(subcmd, "keepalive ", 10) == 0) {
@@ -6405,6 +6602,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
         }
         gWifi.pendScan.pending = true;
         IOLockUnlock(gWifi.lock);
+        wifiWakeServiceLoop();
         for (uint32_t ms = 0; ms < 6000u; ms += 20u) {
             if (__atomic_load_n(&gWifi.scanDoneSeq, __ATOMIC_ACQUIRE) != prevSeq) break;
             IOSleep(20);
@@ -6448,7 +6646,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
         sm8845_usbcon_printf("[wifi] disconnect signaled\r\n");
         return;
     }
-    sm8845_usbcon_printf("[wifi] usage: s6 wifi <ce|htc|wmi|dp [dump]|scan|rescan|join <ssid> [psk]|leave|status>\r\n");
+    sm8845_usbcon_printf("[wifi] usage: s6 wifi <ce|htc|wmi|dp [dump]|scan|rescan|join <ssid> [psk]|leave|status|pace [on|off]>\r\n");
 }
 
 // ---- AWDL C ABI Bridge (Opd2515WifiAwdl.cpp <-> WCN7750 SNOC vdev 1) ----
@@ -6469,6 +6667,7 @@ extern "C" int opd2515_wifi_awdl_configure(int enable, uint32_t oper_mode, const
     }
     gWifi.pendAwdlCfg = true;
     IOLockUnlock(gWifi.lock);
+    wifiWakeServiceLoop();
     return 0;
 }
 
@@ -6539,6 +6738,7 @@ extern "C" void opd2515_wifi_awdl_sleep_quiesce_hw(void) {
     if (!gWifi.awdlEnabled && !gWifi.awdlVdevUp) return;
     uint32_t seq0 = __atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gWifi.pendAwdlSleep, true, __ATOMIC_RELEASE);
+    wifiWakeServiceLoop();
     for (uint32_t ms = 0; ms < 40u; ms += 2u) {
         if (__atomic_load_n(&gWifi.awdlCmdDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
         IOSleep(2);
@@ -6608,6 +6808,7 @@ extern "C" void opd2515_wifi_awdl_set_mac(const uint8_t mac[6]) {
     memcpy(gWifi.pendAwdlMac, mac, 6u);
     gWifi.pendAwdlMacChange = true;
     IOLockUnlock(gWifi.lock);
+    wifiWakeServiceLoop();
 }
 
 extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
