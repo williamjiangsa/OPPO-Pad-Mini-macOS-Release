@@ -1288,6 +1288,15 @@ static IOLock * agx_clients_lock;
 static class AGXDeviceUserClient * agx_clients;
 static bool agx_stopping;
 
+/*
+ * T7.1 (a–e): wired bytes deliberately leaked on purpose -- a hang's kept buffers (unmapAll), an import whose pages the
+ * TLB would not forget (unmapAll, icegpu_tlbkeep) and a BoFree whose TLB sync did not finish (icegpu_tlbkeep). Those
+ * slots leave the per-BO scan (memory == NULL), so without this the [agx] dump's totals would silently under-count the
+ * GPU's real wiring. Atomic so the dump (agx_clients_lock only) can read them while a connection leaks under its lock_.
+ */
+static volatile uint64_t agx_leak_bytes;
+static volatile uint32_t agx_leak_bos;
+
 static IOLock *
 agx_clients_lock_get(void)
 {
@@ -1716,6 +1725,7 @@ AGXDeviceUserClient::usbconDump(void)
 		return;
 	}
 	uint32_t total = 0, busy = 0;
+	uint64_t ownAll = 0, impAll = 0; /* T7.1 (d): summed over the clients whose lock_ was taken (busy ones read as 0) */
 	uint64_t bhSync = __atomic_load_n(&agx_retire_q.sync_freed, __ATOMIC_RELAXED);
 	uint64_t bhDef = 0, bhRet = 0, bhPend = 0, bhRearm = 0;
 	uint64_t bhFail = __atomic_load_n(&agx_retire_q.init_fail, __ATOMIC_RELAXED);
@@ -1755,12 +1765,35 @@ AGXDeviceUserClient::usbconDump(void)
 		absolutetime_to_nanoseconds(c->waitAbs_, &waitNs);
 		absolutetime_to_nanoseconds(c->cleanAbs_, &cleanNs);
 		absolutetime_to_nanoseconds(c->cleanMax_, &cleanMaxNs);
-		IOLockUnlock(c->lock_);
-		if (subs == 0 && waits == 0) {
-			continue;
+		/* T7.1 (b): the connection's buffers, as renderRows walks them -- a quiet client holding RAM stays visible (a) */
+		const uint32_t cap = c->cap_;
+		uint64_t own = 0, imp = 0, big = 0;
+		uint32_t bos = 0, views = 0;
+		for (uint32_t i = 0; i < cap; i++) {
+			const AGXBo * b = &c->bos_[i];
+
+			if (b->handle == 0 || b->memory == NULL) {
+				continue;
+			}
+			bos++;
+			if (b->imported) {
+				imp += b->bytes;
+			} else {
+				own += b->bytes;
+				if (b->view != NULL) {
+					views++;
+				}
+			}
+			if (b->bytes > big) {
+				big = b->bytes;
+			}
 		}
+		IOLockUnlock(c->lock_);
+		ownAll += own;
+		impAll += imp;
+		/* (name_ and pid_ are set once at birth; the connection stays linked while agx_clients_lock is held) */
 		sm8845_usbcon_printf(
-		    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu)\r\n",
+		    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu) bos=%u/%u own=%lluMB imp=%lluMB views=%u largest=%lluKB\r\n",
 		    c->name_, c->pid_, wc, kfp, subs,
 		    (unsigned long long)(subs ? (lookNs / 1000ull) / subs : 0ull),
 		    (unsigned long long)(lookMaxNs / 1000ull),
@@ -1769,10 +1802,17 @@ AGXDeviceUserClient::usbconDump(void)
 		    (unsigned long long)(cleanMaxNs / 1000ull),
 		    invw, waits,
 		    (unsigned long long)(waits ? (waitNs / 1000ull) / waits : 0ull),
-		    longw, msubs, mskips, (unsigned long long)mckb);
+		    longw, msubs, mskips, (unsigned long long)mckb,
+		    bos, cap, (unsigned long long)(own >> 20), (unsigned long long)(imp >> 20), views,
+		    (unsigned long long)(big >> 10));
 	}
 	IOLockUnlock(agx_clients_lock);
-	sm8845_usbcon_printf("[agx] END clients=%u busy=%u\r\n", total, busy);
+	const uint64_t leakB = __atomic_load_n(&agx_leak_bytes, __ATOMIC_RELAXED);
+	const uint32_t leakN = (uint32_t)__atomic_load_n(&agx_leak_bos, __ATOMIC_RELAXED);
+	sm8845_usbcon_printf(
+	    "[agx] END clients=%u busy=%u own_total=%lluMB imp_total=%lluMB leak=%lluMB/%u\r\n", total, busy,
+	    (unsigned long long)(ownAll >> 20), (unsigned long long)(impAll >> 20),
+	    (unsigned long long)(leakB >> 20), leakN);
 }
 
 extern "C" void opd2515_agx_usbcon_dump(void);
@@ -2116,6 +2156,9 @@ AGXDeviceUserClient::unmapAll(bool wait)
 				 */
 				IOLog("agx: %s: BO %llu (%llu bytes at %#llx): the unmap's TLB sync did not finish: its pages are kept "
 				    "(icegpu_tlbkeep)\n", name_, bos_[i].handle, bos_[i].bytes, bos_[i].iova);
+				/* T7.1 (e): keep the wired count honest -- these pages leave the [agx] per-BO scan (memory == NULL) but stay wired */
+				__atomic_fetch_add(&agx_leak_bytes, bos_[i].bytes, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&agx_leak_bos, 1u, __ATOMIC_RELAXED);
 				bos_[i].memory = NULL;
 				bos_[i].view = NULL;
 				bos_[i].hold = NULL;
@@ -2127,12 +2170,21 @@ AGXDeviceUserClient::unmapAll(bool wait)
 		gpu_->space_destroy(space_);
 	} else {
 		IOLog("agx: %s: fence %u never came: its buffers and GPU space are kept\n", name_, last_);
+		uint64_t kept = 0;
+		uint32_t keptBos = 0;
 		for (uint32_t i = 0; i < cap_; i++) {
+			/* T7.1 (e): account the hang's kept wiring before the slots leave the [agx] per-BO scan */
+			if ((bos_[i].handle != 0 || bos_[i].memory != NULL) && bos_[i].bytes != 0) {
+				kept += bos_[i].bytes;
+				keptBos++;
+			}
 			bos_[i].memory = NULL;  /* (leaked on purpose: wired, still in the GPU's tables) */
 			bos_[i].view = NULL;
 			bos_[i].hold = NULL;
 			bos_[i].handle = 0;
 		}
+		__atomic_fetch_add(&agx_leak_bytes, kept, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&agx_leak_bos, keptBos, __ATOMIC_RELAXED);
 		count_ = 0;
 	}
 	stopped_ = true;
@@ -2939,6 +2991,9 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					 */
 					IOLog("agx: %s: BoFree %llu (%llu bytes at %#llx): the TLB sync did not finish: its pages are kept "
 					    "(icegpu_tlbkeep)\n", name_, bo->handle, bo->bytes, bo->iova);
+					/* T7.1 (e): the same honest wiring -- counted here, then the slot is gone from every later scan */
+					__atomic_fetch_add(&agx_leak_bytes, bo->bytes, __ATOMIC_RELAXED);
+					__atomic_fetch_add(&agx_leak_bos, 1u, __ATOMIC_RELAXED);
 					bzero(bo, sizeof(*bo));
 					count_--;
 					break;
