@@ -75,9 +75,9 @@ git fetch origin && git reset --hard origin/main
 # 2. 校验仓库内纯开源 EFI 与随行套件 SHA-256
 (cd releases && shasum -a 256 -c SHA256SUMS.txt)
 
-# 3. 初始化/同步 UniXNU Fork 至最新锁定提交 (ec9c337)
+# 3. 初始化/同步 UniXNU Fork 至最新锁定提交 (3af1880)
 bash scripts/setup_build.sh
-git -C work/UniXNU fetch origin && git -C work/UniXNU checkout ec9c337
+git -C work/UniXNU fetch origin && git -C work/UniXNU checkout 3af1880
 git -C work/UniXNU submodule sync --recursive && git -C work/UniXNU submodule update --init --recursive
 
 # 4. 确保 python3 >= 3.11 且 llvm 在 PATH 中，拉取/刷新配置
