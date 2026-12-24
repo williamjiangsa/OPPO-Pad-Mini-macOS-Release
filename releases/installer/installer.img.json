@@ -1,0 +1,11 @@
+{
+  "bytes": 116944896,
+  "cmdline": "",
+  "gate_d_window_ok": true,
+  "image": "/home/ubantu/out/installer.img",
+  "image_sha256": "852fc4caa54212553f0899f30199af763a0f41f0ab1936f68f05f34a7349339a",
+  "kernel_bytes": 116939264,
+  "kernel_sha256": "2f71db251cb86af724ac47f6fc6e5bf7212fb634b6c6c2b618e26fc44f9b839c",
+  "mib": 111.53,
+  "ramdisk_bytes": 0
+}
