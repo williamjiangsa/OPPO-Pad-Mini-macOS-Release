@@ -113,17 +113,20 @@
 
 ### V6 · T7 / Issue #85 GPU 取证（阶段 2 GPU 线输入）
 
-**只读 boot-arg**；需**一次重启** → **业主授权**。
+**只读 boot-arg / 用户态 env**；需**一次重启**（改 boot-arg 时）→ **业主授权**。取证配方见 [GPU-01-RCA.md](./GPU-01-RCA.md) §9.1（工人 B）。
+
+**置顶判定项 G7（必须先回答）**：先确认 **#85 在当前 HEAD 是否仍复现（三个 M6 开关已默认 ON 之后）**（`GPU-01-RCA.md` §9.4）。**G7 必须最先回答。** 若 #85 已被 `m2v-lazy-staging` / `m2v-trim-reserves` / `tu-bo-cache-trim` 三个默认 ON 部分缓解，**GPU-01 的目标数字就必须先重测再定**。
 
 | 步骤 | 命令 | 预期 / 阈值 | 证据 |
 |------|------|-------------|------|
-| 1 加参 | GBL 启动项或 `boot-args` 增加：`icemem=30 icerender=30`（30s 周期，可改 60） | 内核接受（boot-args 总长 **< 1020 B**，见 L-18） | 当前 `sysctl kern.bootargs` 或串口 |
-| 2 复现 | 打开 Safari + 微信 + 备忘录等 3–5 个 GPU 客户端；使用 10–15 min | 串口 / `log show` 出现 `icemem:` / `icerender:` 行 | `python3 scripts/collect_logs.py --topic gpu` |
-| 3 记录 | 对每个活跃客户端记录：**own/imp/views/largest(bos)**、Top 进程名 | 出现 **~1.53–1.54 MiB/BO** 指纹（315MiB/204 量级）或记录实际值 | 表格抄录 |
+| 0 G7 | 在**未改** M6 默认开关的前提下按下列步骤取证，对照 Issue #85 现象是否仍出现 | 明确「仍复现 / 已缓解 / 不复现」 | 结论一行写入 V6 摘要 |
+| 1 加参 | GBL 启动项或 `boot-args` 增加（`GPU-01-RCA.md` §9.1.1）：<br>`icemem=30 icerender=30 diag=1 tu-debug=bos`<br>（30s 周期，可改 60）<br>另：**V6-1** boot-arg **`diag=1`**（`NativeAdrenoMetalPlugin.mm:526-527` → `SHENG_DIAG=1`）→ 前端每周期打印 **`MEM2`（6 行）+ `RT2`（6 行）+ `TUC`（1 行）**；**`RT2 alloc-bytes texture/block/ring/stage`**（`:8120-8121`）<br>**V6-2**：boot-arg **`tu-debug=bos`** 或写 **`/private/var/ngpu/tu_debug`**（`NativeAdrenoMetalPlugin.mm:385-388`）**完全不占 boot-args，推荐用文件方式** → Mesa `tu_debug_bos` 按**名字**统计 BO | 内核接受（boot-args 总长 **< 1020 B**，见 L-18）；`diag=1 tu-debug=bos` 约 20 B，余量充足 | `sysctl kern.bootargs` / 串口 / `log show` |
+| 2 复现 | 打开 Safari + 微信 + 备忘录等 3–5 个 GPU 客户端；使用 10–15 min | 串口 / `log show` 出现 `icemem:` / `icerender:` / `MEM2` / `RT2` / `TUC` 行 | `python3 scripts/collect_logs.py --topic gpu` |
+| 3 记录 | ① **分开抄录**：串口 **`gpu agx`** → **`[agx]` 行的生命周期 `subs`**（`usbconDump()`，**V6-4**），与 **`icerender:` 行的窗口 `subs`**（每窗口清零）——**不分开抄录则 G5 无解**（§1.5）。<br>② **`icerender:` 行**：记录 **`viewed MB` 与 `own MB` 两个数**，以及 `largest … '<meta>'` 的名字（**V6-3**）。<br>③ 内核侧：**own/imp/views/largest(bos)**、Top 进程名。<br>④ 用户态：**`RT2 alloc-bytes texture/block/ring/stage`**；`MEM2 reserve=/idle=`、`MEM2 tex_block=/held=`；按名字 BO 统计（**V6-2**）。 | 出现 **~1.53–1.54 MiB/BO** 指纹（315MiB/204 量级）或记录实际值 | 表格抄录 |
 | 4 限额 | 确认 `gpu wired 限额` boot-arg **为 0 或未设**（不得用限额掩盖） | T7.2 默认不限制 | boot-args |
-| 5 收尾 | 去掉取证 boot-arg 或恢复 ESP **active** 槽纯配置 | 系统正常启动 | — |
+| 5 收尾 | 去掉取证 boot-arg、删除或清空 `/private/var/ngpu/tu_debug`（若用过），或恢复 ESP **active** 槽纯配置 | 系统正常启动 | — |
 
-**判定**：**PASS** = 取得完整 `icemem`/`icerender` 表 + Top 进程（E2 素材）。**BLOCKED** = 无法重启或无法加 boot-arg。  
+**判定**：**PASS** = G7 已结论 + 取得完整 `icemem`/`icerender` + **`[agx]`/`icerender:` 分项 subs** + `MEM2`/`RT2`（含 **ring/stage**）+ Top 进程（E2 素材）。**BLOCKED** = 无法重启或无法加 boot-arg。  
 **失败分支**：无「转向」——仅补采；阶段 2 GPU-01 依赖本证据。
 
 ---
