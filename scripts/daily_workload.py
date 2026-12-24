@@ -379,19 +379,44 @@ class StreamCollector:
 AGX_MEM_BASE_MAX_MB = 64  # T7.1 (f): max own+imp END-footprint drift between two runs' same checkpoint for a strict diff
 
 
-def parse_agx_mem(text: str) -> dict[str, Any]:
-    """Parse a `gpu agx` serial dump into GPU wired-memory totals (T7.1).
+def format_agx_mem_checkpoint(label: str, mem: dict[str, Any]) -> str | None:
+    """One-line `[dw] agx_mem` summary for serial checkpoints (T7.1 + T7.2)."""
+    if not mem or mem.get("clients") is None and mem.get("rows", 0) == 0:
+        return None
+    parts = [
+        f"clients={mem.get('clients', '?')}",
+        f"busy={mem.get('busy', '?')}",
+    ]
+    if mem.get("has_totals"):
+        parts.append(f"own_total={mem.get('own_total_mb', 0)}MB")
+        parts.append(f"imp_total={mem.get('imp_total_mb', 0)}MB")
+    else:
+        parts.append(f"own_sum={mem.get('own_mb', 0)}MB")
+        parts.append(f"imp_sum={mem.get('imp_mb', 0)}MB")
+    if mem.get("has_leak"):
+        parts.append(f"leak={mem.get('leak_mb', 0)}MB/{mem.get('leak_bos', 0)}")
+    if mem.get("has_refus"):
+        parts.append(f"refus_total={mem.get('refus_total', 0)}")
+        if int(mem.get("refus_rows", 0) or 0) > 0:
+            parts.append(f"refus_rows={mem['refus_rows']}")
+    return f"[dw] agx_mem {label}: " + " ".join(parts)
 
-    Reads the END line (`clients= busy= own_total=MB imp_total=MB leak=MB/N`, the leak being the
-    deliberately kept wiring of the GPU-hang / icegpu_tlbkeep paths) and sums the per-client
-    `bos=%u/%u own=%lluMB imp=%lluMB views=%u largest=%lluKB` columns. Returns {} on missing or
-    unparseable output; `has_totals` / `has_leak` mark which END columns this build emits
-    (pre-T7.1 kernels carry neither, so the strict gate skips them instead of reading 0).
+
+def parse_agx_mem(text: str) -> dict[str, Any]:
+    """Parse a `gpu agx` serial dump into GPU wired-memory totals (T7.1) and quota refusals (T7.2).
+
+    Reads the END line (`clients= busy= own_total=MB imp_total=MB leak=MB/N refus_total=N`, the
+    leak being the deliberately kept wiring of the GPU-hang / icegpu_tlbkeep paths; refus_total is
+    the boot-sum of `agx_own_cap_mb` mBoAlloc refusals) and sums per-client
+    `bos=%u/%u own=%lluMB imp=%lluMB views=%u largest=%lluKB refus=%u` columns. Returns {} on
+    missing or unparseable output; `has_totals` / `has_leak` / `has_refus` mark which END columns
+    this build emits (pre-T7.1/T7.2 kernels omit them, so the strict gate skips instead of reading 0).
     """
     out: dict[str, Any] = {
         "rows": 0, "bos": 0, "cap": 0, "views": 0,
         "own_mb": 0, "imp_mb": 0, "largest_kb": 0,
-        "has_totals": False, "has_leak": False,
+        "refus_rows": 0, "refus_sum": 0,
+        "has_totals": False, "has_leak": False, "has_refus": False,
     }
     if not text or "[agx]" not in text:
         return {}
@@ -413,13 +438,18 @@ def parse_agx_mem(text: str) -> dict[str, Any]:
             if m_leak:
                 out["leak_mb"] = int(m_leak.group(1))
                 out["leak_bos"] = int(m_leak.group(2))
+            m_refus_end = re.search(r"\brefus_total=(\d+)\b", ln)
+            out["has_refus"] = bool(m_refus_end)
+            if m_refus_end:
+                out["refus_total"] = int(m_refus_end.group(1))
             continue
         if "[agx] no clients" in ln:
             out["clients"] = 0
             out["busy"] = 0
             continue
         m_row = re.search(
-            r"\[agx\] \S+\(\d+\):.*?\bbos=(\d+)/(\d+) own=(\d+)MB imp=(\d+)MB views=(\d+)(?: largest=(\d+)KB)?",
+            r"\[agx\] \S+\(\d+\):.*?\bbos=(\d+)/(\d+) own=(\d+)MB imp=(\d+)MB views=(\d+)"
+            r"(?: largest=(\d+)KB)?(?: refus=(\d+))?",
             ln,
         )
         if m_row:
@@ -431,6 +461,11 @@ def parse_agx_mem(text: str) -> dict[str, Any]:
             out["views"] += int(m_row.group(5))
             if m_row.group(6) is not None:
                 out["largest_kb"] = max(int(out["largest_kb"]), int(m_row.group(6)))
+            if m_row.group(7) is not None:
+                n_ref = int(m_row.group(7))
+                out["refus_sum"] += n_ref
+                if n_ref > 0:
+                    out["refus_rows"] += 1
     if out.get("clients") is None and out["rows"] == 0:
         return {}
     return out
@@ -1118,6 +1153,9 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
             # Capture kernel baseline checkpoint *after* batt suspend settle so preconditions
             # and pm_idle/wifi deltas align strictly with the measured sampling window.
             k_before = ctx.capture_kernel_checkpoint("start")
+            agx_line = format_agx_mem_checkpoint("start", k_before.get("agx_mem") or {})
+            if agx_line:
+                print(agx_line, flush=True)
 
             def _on_tick(tk: dict[str, Any]) -> None:
                 if not args.quiet:
@@ -1236,6 +1274,9 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
                 print(f"[dw] WARN: collector ended with error: {collector.error}", file=sys.stderr)
 
             k_after = ctx.capture_kernel_checkpoint("end")
+            agx_line = format_agx_mem_checkpoint("end", k_after.get("agx_mem") or {})
+            if agx_line:
+                print(agx_line, flush=True)
             u_after = ctx.capture_user_checkpoint()
             touch_after = None
             if pad is not None and with_serial:
@@ -1372,6 +1413,8 @@ def _agx_mem_gate(base: dict[str, Any], curr: dict[str, Any], d: dict[str, Any])
     - ERROR: within one run the deliberate-leak total (GPU hang / icegpu_tlbkeep kept wiring) grew
       across the window: pages leaked mid-run, the memory state is not steady;
     - WARN: leak already nonzero at the start: the END own/imp totals under-count the GPU's real wiring.
+    - WARN (T7.2): `refus_total` grew within a run or differs across runs at the same checkpoint while
+      `agx_own_cap_mb` is armed — quota refusals imply cap pressure, not a steady-state A/B window.
     """
 
     def ends(rep: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1416,6 +1459,34 @@ def _agx_mem_gate(base: dict[str, Any], curr: dict[str, Any], d: dict[str, Any])
                     "(不计入 END own/imp 总量，实际显存占用更高)"
                 ),
             })
+    for label, b_x, c_x in (("起点", bs, cs), ("终点", be, ce)):
+        if not (b_x.get("has_refus") and c_x.get("has_refus")):
+            continue
+        rb, rc = int(b_x.get("refus_total") or 0), int(c_x.get("refus_total") or 0)
+        if rb != rc:
+            d["warnings"].append({
+                "code": "AGX_OWN_REFUS_DELTA", "severity": "WARN", "key": "agx_mem",
+                "message": (
+                    f"两次运行 GPU 配额拒绝计数（[agx] END refus_total, {label} checkpoint）不一致: "
+                    f"Baseline={rb} vs Current={rc}（T7.2 agx_own_cap_mb 曾拒绝 mBoAlloc，窗口非稳态）"
+                ),
+            })
+    if bs.get("has_refus") and be.get("has_refus") and int(be.get("refus_total") or 0) > int(bs.get("refus_total") or 0):
+        d["warnings"].append({
+            "code": "AGX_OWN_REFUS_GROWTH", "severity": "WARN", "key": "agx_mem",
+            "message": (
+                f"Baseline 运行窗口内 refus_total 增长: {bs.get('refus_total')} → {be.get('refus_total')} "
+                f"(per-row refus_sum start={bs.get('refus_sum', 0)} end={be.get('refus_sum', 0)})"
+            ),
+        })
+    if cs.get("has_refus") and ce.get("has_refus") and int(ce.get("refus_total") or 0) > int(cs.get("refus_total") or 0):
+        d["warnings"].append({
+            "code": "AGX_OWN_REFUS_GROWTH", "severity": "WARN", "key": "agx_mem",
+            "message": (
+                f"Current 运行窗口内 refus_total 增长: {cs.get('refus_total')} → {ce.get('refus_total')} "
+                f"(per-row refus_sum start={cs.get('refus_sum', 0)} end={ce.get('refus_sum', 0)})"
+            ),
+        })
     if any(w["severity"] == "ERROR" for w in d["warnings"][n0:]):
         d["comparable"] = False
 
