@@ -38,6 +38,7 @@
 
 #include "Opd2515Rproc.h"
 #include "Opd2515BtProto.h"
+#include "Opd2515PeriphSleep.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
@@ -136,6 +137,7 @@ static volatile int gScoFcReq = -1;
 static bool gScoNvmTag28 = false;
 static volatile uint32_t gTraceMode = 0u;
 static volatile uint32_t gTraceBudget = 0u;
+static volatile uint32_t gS2idleRxHold = 0u; /* PWR-05: pause UART RX/TX drain, keep IBS */
 
 /* Protocol engine + framers + IBS + TX self-heal guard (pump thread owns these once up) */
 static OpdBtEngine      gEngine;
@@ -1704,8 +1706,9 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             bool rfrHeld = false;
             uint32_t now = bt_now_ms();
 
+            const uint32_t s2iHold = __atomic_load_n(&gS2idleRxHold, __ATOMIC_ACQUIRE);
             /* 1. Drain UART RX FIFO -> chip H4 parser -> /dev/cu.BLTH (with HW RFR backpressure!) */
-            if (rx_free_space() >= OPD_BT_PKT_MAX) {
+            if (!s2iHold && rx_free_space() >= OPD_BT_PKT_MAX) {
                 uint32_t rxn = 0u;
                 while (rxn < (uint32_t)sizeof(tmp) && (bt_rd32(gSe, 0x804u) & 0x1ffffffu)) {
                     tmp[rxn++] = (uint8_t)(bt_rd32(gSe, 0x780u) & 0xffu);
@@ -1719,7 +1722,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                     gLastActivityMs = now;
                     busy = true;
                 }
-            } else if (bt_rd32(gSe, 0x804u) & 0x1ffffffu) {
+            } else if (!s2iHold && (bt_rd32(gSe, 0x804u) & 0x1ffffffu)) {
                 /* Hold UART RX FIFO full so GENI auto-RFR throttles WCN7750 without dropping frames */
                 gStatRfrHold++;
                 rfrHeld = true;
@@ -1748,7 +1751,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             }
 
             /* 2b. Drain /dev/cu.BLTH TX FIFO -> host H4 parser -> UART TX */
-            if (!opd_bt_txguard_should_skip_tx(&gTxGuard)) {
+            if (!s2iHold && !opd_bt_txguard_should_skip_tx(&gTxGuard)) {
                 if (deferHostCmd) {
                     uint32_t budget = 256u;
                     while (budget > 0u && !opd_bt_txguard_should_skip_tx(&gTxGuard)) {
@@ -1834,6 +1837,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                     !opd_bt_lerdy_waiting(&gEngine) && !opd_bt_lesec_waiting(&gEngine)) {
                     waitMs = 100u;
                 }
+                if (s2iHold) waitMs = 100u;
                 bt_worker_sleep_ms(waitMs, hostTxPaused);
             }
         } else {
@@ -2126,4 +2130,8 @@ void opd2515_bt_init(void) {
     if (kernel_thread_start(bt_worker_thread, NULL, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
     }
+}
+
+void opd2515_bt_s2idle_set(uint32_t on) {
+    __atomic_store_n(&gS2idleRxHold, on ? 1u : 0u, __ATOMIC_RELEASE);
 }

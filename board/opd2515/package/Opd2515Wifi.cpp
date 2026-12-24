@@ -16,6 +16,8 @@
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
+#include "Opd2515PeriphSleep.h"
+#include "Opd2515PeriphSleepProto.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -676,6 +678,9 @@ struct WifiCtrlState {
     Opd2515WifiBss sortTmpBss = {};
     PendingConnectReq activeConnReq = {};
     PendingScanReq    activeScanReq = {};
+    // PWR-05: overlay T1 long-idle while s2idle holds. Does not flip paceBackoffEnabled.
+    volatile uint32_t s2idleHold = 0u;
+    uint8_t           s2idleWasUp = 0u;
 };
 
 WifiCtrlState gWifi;
@@ -5496,9 +5501,10 @@ void wifiWorkerLoop(void *, wait_result_t) {
         }
 
         // 2. Handle queued connect request
+        const uint32_t s2iHold = __atomic_load_n(&gWifi.s2idleHold, __ATOMIC_ACQUIRE);
         bool hasConn = false;
         IOLockLock(gWifi.lock);
-        if (gWifi.pendConn.pending) {
+        if (gWifi.pendConn.pending && !s2iHold) {
             gWifi.activeConnReq = gWifi.pendConn;
             gWifi.pendConn.pending = false;
             hasConn = true;
@@ -5513,7 +5519,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
         bool hasScan = false;
         const bool joiningNow = (gWifi.staState >= OPD_STA_AUTH && gWifi.staState < OPD_STA_UP);
         IOLockLock(gWifi.lock);
-        if (gWifi.pendScan.pending && !gWifi.scanActive && !joiningNow) {
+        if (gWifi.pendScan.pending && !gWifi.scanActive && !joiningNow && !s2iHold) {
             gWifi.activeScanReq = gWifi.pendScan;
             gWifi.pendScan.pending = false;
             hasScan = true;
@@ -5623,7 +5629,12 @@ void wifiWorkerLoop(void *, wait_result_t) {
 
         const opd2515_wifi_pace::PaceDecision pace = opd2515_wifi_pace::paceServiceLoop(pin);
         if (pace.reason < opd2515_wifi_pace::kPaceReasonCount) gWifi.paceTicks[pace.reason]++;
-        wifiPaceWait(pace.sleepMs, pace.interruptible);
+        if (s2iHold) {
+            // Overlay T1 kPaceIdleLongMs. Do not change paceBackoffEnabled.
+            wifiPaceWait(opd2515_periph_sleep::kWifiQuiesceMs, true);
+        } else {
+            wifiPaceWait(pace.sleepMs, pace.interruptible);
+        }
     }
 }
 
@@ -5678,6 +5689,36 @@ void wifiPrintScanTable() {
 }
 
 } // namespace
+
+extern "C" void opd2515_wifi_s2idle_quiesce(void) {
+    const uint8_t wasUp = (gWifi.staState == OPD_STA_UP) ? 1u : 0u;
+    gWifi.s2idleWasUp = wasUp;
+    __atomic_store_n(&gWifi.s2idleHold, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifi.pendAbortScan, true, __ATOMIC_RELEASE);
+    wifiWakeServiceLoop();
+}
+
+extern "C" void opd2515_wifi_s2idle_resume(int did_freeze) {
+    __atomic_store_n(&gWifi.s2idleHold, 0u, __ATOMIC_RELEASE);
+    const uint8_t stillUp = (gWifi.staState == OPD_STA_UP) ? 1u : 0u;
+    const uint8_t haveSsid = (gWifi.activeConnReq.ssidLen > 0u) ? 1u : 0u;
+    if (opd2515_periph_sleep::wifiShouldReconnect(
+            static_cast<uint8_t>(did_freeze ? 1u : 0u),
+            gWifi.s2idleWasUp, stillUp, haveSsid)) {
+        wifiEnsureLocks();
+        if (gWifi.lock) IOLockLock(gWifi.lock);
+        gWifi.pendConn = gWifi.activeConnReq;
+        gWifi.pendConn.pending = true;
+        uint32_t gen = ++gWifi.nextConnGen;
+        if (gen == 0u) gen = ++gWifi.nextConnGen;
+        gWifi.pendConn.gen = gen;
+        __atomic_store_n(&gWifi.queuedConnGen, gen, __ATOMIC_RELEASE);
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        sm8845_usbcon_printf("[wifi] s2idle resume: re-queue join ssidLen=%u\r\n",
+                             gWifi.activeConnReq.ssidLen);
+    }
+    wifiWakeServiceLoop();
+}
 
 // ---- Public C API ----
 extern "C" void opd2515_wifi_autostart(void) {
