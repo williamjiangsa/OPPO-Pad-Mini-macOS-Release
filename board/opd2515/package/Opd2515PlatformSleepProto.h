@@ -15,13 +15,13 @@
 // ---------------------------------------------------------------------------
 // How the cores actually stop
 // ---------------------------------------------------------------------------
-// There is deliberately NO CPU hot-unplug here. Once the sequencer has taken every
-// driver off and every periodic worker has backed off, the scheduler has nothing to
-// run, so all 8 cores fall into cpu_idle() -> opd2515_psci_idle_wfi() (patch 0014)
-// on their own. That path already implements the OSI last-man coordination: the last
-// core to park requests the cluster/system state, gated on min(next_pop) meeting the
-// state's min-residency. The boot CPU's own "poll period" IS its next_pop, which is
-// why kPollMsMin is 100 ms - comfortably above SS3's 10150 us min-residency.
+// PWR-03: after `s6 sleep on`, enterPlatformSleep calls patch 0048
+// opd2515_s2idle_enter() which parks the other 7 CPUs in PSCI CPU_SUSPEND and
+// freeze-loops the boot CPU (IAR1/EOIR1). The settle phase before freeze still
+// uses this file's pollStep() so a still-down power key cannot self-wake.
+// Patch 0014 OSI last-man (C4/CL5/SS3) remains the PSCI policy; 0048 only adds
+// strict last-man so a lighter state cannot last the whole freeze.
+// kPollMsMin is 100 ms - comfortably above SS3's 10150 us min-residency.
 //
 // Explicit PE_cpu_halt() unplugging (patch 0020) is NOT used: re-plugging a core
 // through GBL/UEFI PSCI has never been exercised on this board and a failed re-plug
@@ -30,7 +30,8 @@
 // ---------------------------------------------------------------------------
 // Two-tier risk gating (boot-args)
 // ---------------------------------------------------------------------------
-//   opd-sleep-en=1   (worker D, default 0) - arms the whole chain at all.
+//   opd-sleep-en=1   (sequencer IOPM interest, default 0) - does NOT set platform_live.
+//   s6 sleep on      (PWR-03, default off) - sets platform_live and allows 0048 freeze.
 //   opd-ss3-en=1     (this file, default 0) - additionally raises the PSCI idle mode
 //                    to 3 (SS3) for the duration of the sleep window.
 //

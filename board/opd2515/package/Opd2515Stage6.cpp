@@ -32,6 +32,7 @@ extern "C" {
 
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_stage7_handle_s6_cmd(const char *arg);
+int  opd2515_suspend_handle_s6_sleep(const char *arg);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void opd2515_fw_list_slot_part(const char *part_base, const char *dir_path, const char *filter);
 int  opd2515_fw_read_slot_file(const char *part_base, const char *path,
@@ -3108,6 +3109,7 @@ int cmdS6(const char *line) {
             "  s6 mic survey|swr|stop                  - WCD9378 RO survey | swr2 enum | stop live\r\n"
             "  s6 mic capture|live [0=dual|1-4]        - WCD9378 stock dual/mono capture\r\n"
             "  s6 mic cap <type> <idx> <mask> [amic] [flags] - parameterized CODEC_DMA_TX test\r\n"
+            "  s6 sleep on|off|status                  - CPU s2idle core (default OFF, Hot-Toggle)\r\n"
             "  swr|txm|vam|swrm dump|r|w ...           - whitelisted live register debug\r\n");
         return 1;
     } else if (strcmp(arg, "all") == 0)         cmd = kS6All;
@@ -3219,6 +3221,10 @@ int cmdS6(const char *line) {
         __atomic_store_n(&gMicCap.capFlags, 2u, __ATOMIC_RELEASE); // 24-bit HW EP (stock backend_conf.xml)
         (void)launchMicLive();
         return 1;
+    } else if (strncmp(arg, "sleep", 5) == 0 && (arg[5] == '\0' || arg[5] == ' ')) {
+        const char *p = arg + 5;
+        while (*p == ' ') ++p;
+        return opd2515_suspend_handle_s6_sleep(p);
     } else if (opd2515_stage7_handle_s6_cmd(arg)) {
         return 1;
     } else if (opd2515_sensors_handle_s6_cmd(arg)) {
