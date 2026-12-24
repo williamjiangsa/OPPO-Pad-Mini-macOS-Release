@@ -69,6 +69,7 @@ LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 SUSPEND_HOST_TEST_CPP = ROOT / "tests/suspend_host_test.cpp"
 SLEEP_FORENSICS_HOST_TEST_CPP = ROOT / "tests/sleep_forensics_host_test.cpp"
 UFS_SUSPEND_HOST_TEST_CPP = ROOT / "tests/ufs_suspend_host_test.cpp"
+AGX_RECOVERY_HOST_TEST_CPP = ROOT / "board/opd2515/agx_recovery_host_test.cpp"
 PLATFORM_SLEEP_HOST_TEST_CPP = ROOT / "tests/platform_sleep_host_test.cpp"
 NET_SUSPEND_HOST_TEST_CPP = ROOT / "tests/net_suspend_host_test.cpp"
 BTN_PACE_HOST_TEST_CPP = ROOT / "tests/btn_pace_host_test.cpp"
@@ -644,11 +645,13 @@ def gate_c_host_unit_test(
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
+        # Phase 2 registrations. GPU line (GPU-01/03/06) first, then the hardware-experience batch.
+        ("agx_recovery_host_test", AGX_RECOVERY_HOST_TEST_CPP),
         ("agx_exit_reclaim_host_test", AGX_EXIT_RECLAIM_HOST_TEST_CPP),
+        ("agx_bo_hist_host_test", AGX_BO_HIST_HOST_TEST_CPP),
         ("wifi_roam_host_test", WIFI_ROAM_HOST_TEST_CPP),
         ("usb_role_host_test", USB_ROLE_HOST_TEST_CPP),
         ("stylus_lift_host_test", STYLUS_LIFT_HOST_TEST_CPP),
-        ("agx_bo_hist_host_test", AGX_BO_HIST_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)
@@ -1322,6 +1325,17 @@ def gate_c_host_unit_test(
                 [
                     ROOT / "scripts/notify_telegram_release.py",
                 ],
+            )
+        )
+
+    # DEV-01 pipe2 O_CLOEXEC regression locks the pinned UniXNU fork commit.
+    pipe2_test = ROOT / "tests/test_pipe2_abi.py"
+    if run_portable and pipe2_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_pipe2_abi",
+                pipe2_test,
+                [ROOT / "scripts/setup_build.sh"],
             )
         )
 
