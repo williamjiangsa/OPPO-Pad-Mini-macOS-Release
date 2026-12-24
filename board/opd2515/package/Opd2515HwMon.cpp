@@ -171,6 +171,7 @@ static struct sysctl_oid       gOidGpuExitReclaim = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidUsbOtg = {};
+static struct sysctl_oid       gOidUsbRoleResume = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
 static struct sysctl_oid       gOidUsbStatus = {};
@@ -761,6 +762,14 @@ static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req
     return err;
 }
 
+static int sysctlUsbRoleResume(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_usb_role_resume_enabled());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    return (opd2515_usb_role_resume_set_enabled(static_cast<uint32_t>(val)) == 0) ? 0 : EINVAL;
+}
+
 static int sysctlUsbIdleTimeout(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_usb_get_idle_timeout_sec());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1071,6 +1080,7 @@ static void registerSysctls() {
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
+    regChild(&gOidUsbRoleResume, "usb_role_resume", kRwIntRoot, sysctlUsbRoleResume, "I", "USB-C same-connection host role resume after DFP swap / s2idle (1=ON default, 0=escape)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");
     regChild(&gOidUsbStatus,   "usb_status",   kRoString, sysctlUsbStatus,   "A", "USB-C OTG live role, VBUS telemetry, idle countdown, and deny mask");

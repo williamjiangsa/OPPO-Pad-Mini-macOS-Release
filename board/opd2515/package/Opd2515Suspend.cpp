@@ -20,6 +20,7 @@
 #include "Opd2515PlatformSleep.h"
 #include "Opd2515PeriphSleep.h"
 #include "Opd2515PeriphSleepProto.h"
+#include "Opd2515Usb.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -87,6 +88,7 @@ int conOff(void *) {
     const int started = opd2515_net_sus::beginOff(gConSus);
     if (started < 0) return started;
     sm8845_usbcon_set_s2idle(1);
+    opd2515_usb_on_usbcon_s2idle(1);
     (void)opd2515_net_sus::drainTick(gConSus, 0u, 0u);
     (void)opd2515_net_sus::markGated(gConSus);
     sm8845_usbcon_printf("[usbcon] s2idle OFF (poll %s)\r\n",
@@ -99,6 +101,7 @@ int conOn(void *) {
     if (need == 0) return 0;
     sm8845_usbcon_set_s2idle(0);
     opd2515_net_sus::finishOn(gConSus);
+    opd2515_usb_on_usbcon_s2idle(0);
     sm8845_usbcon_printf("[usbcon] s2idle ON (4ms poll restored)\r\n");
     return 0;
 }

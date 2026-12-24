@@ -678,7 +678,43 @@ struct HostGate {
     uint32_t gen;
     uint64_t sinceMs;
     uint32_t failedGenPlus1; // 0 = none
+    uint32_t lastLeave;      // HostLeaveKind; 8e85e37b LoanEnd analog
 };
+
+enum HostLeaveKind : uint32_t {
+    kHostLeaveNone   = 0u,
+    kHostLeaveUnplug = 1u,
+    kHostLeaveRole   = 2u, // same-connection UFP→DFP (Linux ucsi_partner_change)
+    kHostLeaveFail   = 3u, // xHCI enter / reclaim failure
+};
+
+constexpr uint32_t kHostRoleResumeDefaultOn = 1u;
+
+// 8e85e37b loanEndBars: unplug and data-role swap do not bar; timeout/failure do.
+inline bool hostLeaveBars(uint32_t kind) {
+    return kind == kHostLeaveFail;
+}
+
+inline uint32_t hostLeaveKind(bool connected, bool leavingHost) {
+    if (!leavingHost) return kHostLeaveNone;
+    return connected ? kHostLeaveRole : kHostLeaveUnplug;
+}
+
+inline uint32_t parseHostRoleResumeWrite(int value) {
+    if (value == 0 || value == 1) return static_cast<uint32_t>(value);
+    return 0xffu;
+}
+
+// Enter host only after usbcon is out of s2idle. Escape (enabled=0) skips this
+// extra gate so the pre-3C onOtg path is restored.
+inline bool hostRoleMayEnter(uint32_t resumeEnabled, uint32_t usbconReady) {
+    if (resumeEnabled == 0u) return true;
+    return usbconReady != 0u;
+}
+
+inline uint32_t hostRoleUsbconReadyFromS2idle(int s2idleOn) {
+    return (s2idleOn != 0) ? 0u : 1u;
+}
 
 // Returns +1 to enter host, -1 to leave host, 0 to stay.
 static inline int hostGateStep(HostGate *g, bool open, bool connected, uint32_t gen,
@@ -697,6 +733,26 @@ static inline int hostGateStep(HostGate *g, bool open, bool connected, uint32_t 
 
 static inline void hostGateMarkFailed(HostGate *g, uint32_t gen) {
     g->failedGenPlus1 = gen + 1u;
+    g->lastLeave = kHostLeaveFail;
+}
+
+// Apply a classified leave. Role + resumeEnabled: do not latch failedGen (8e85e37b).
+// Escape resumeEnabled=0 restores the old OnePlus bar-on-role until unplug.
+static inline void hostGateApplyLeave(HostGate *g, uint32_t gen, uint32_t kind,
+                                      uint32_t resumeEnabled) {
+    if (!g) return;
+    g->lastLeave = kind;
+    if (kind == kHostLeaveUnplug) {
+        g->failedGenPlus1 = 0u;
+        return;
+    }
+    if (kind == kHostLeaveRole) {
+        if (resumeEnabled != 0u) return;
+        hostGateMarkFailed(g, gen);
+        g->lastLeave = kHostLeaveRole;
+        return;
+    }
+    if (kind == kHostLeaveFail) hostGateMarkFailed(g, gen);
 }
 
 // When we source VBUS ourselves, our own bus is not an external charger.
