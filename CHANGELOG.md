@@ -7,6 +7,35 @@
 
 ## [未发布] Unreleased
 
+### Phase 2 启动批（2026-12-24）
+
+> 以下主机级改动均标注 **「主机测试通过，待真机 E3」**（与 [FEATURE-GAP-MATRIX.md](docs/porting/FEATURE-GAP-MATRIX.md) 五档一致）；默认 **Hot-Toggle OFF** 项不得在无串口验稳前宣称续航/睡眠收益。
+
+- **开发环境与 pipe2（#100）**（**主机测试通过，待真机 E3**）：
+  - `tests/test_pipe2_abi.py` Fail-before-Fix 回归（`os.pipe()` / `subprocess` ABI）；
+  - `scripts/setup_build.sh` 将 **`UNIXNU_COMMIT` 提升至 `15ed6ae`**（UniXNU `pipe2` retval 修复）；
+  - 新增 **`pins/unixnu.lock.toml`** 与构建钉扎对照。
+- **功耗：UFS Auto-Hibern8（PWR-02 / #89 轨）**（**主机测试通过，待真机 E3**）：
+  - XNU **`0047-opd2515-ufs-auto-hibern8.patch`**，串口 **`ufs ah8`** 热开关，**默认 OFF**。
+- **功耗：平台睡眠 / s2idle 骨架（PWR-03）**（**主机测试通过，待真机 E3**）：
+  - XNU **`0048-opd2515-s2idle-core.patch`** + `Opd2515Suspend` / `opd-sleep-en` 接线，**`kern.opd2515.idle_sleep` 默认 0**。
+- **GPU：故障恢复骨架（GPU-06）**（**主机测试通过，待真机 E3**）：
+  - XNU **`0049-opd2515-gpu-hang-recovery-skeleton.patch`** + 注入 sysctl（**默认 OFF**）；完整一加式恢复仍待后续迭代。
+- **音频：双 TFA9866 立体声槽位（#105）**（**主机测试通过，待真机 E3**）：
+  - Cherry-pick 上游 `240f12d` → 本地 **`97a7f7d`**：`Opd2515Tfa9866Proto.h`，**0x34→0x0210 / 0x35→0x0211**；**高音量破音** Issue 仍 open。
+- **OTA：IPSW Range 校验（#62）**（**主机测试通过，待真机 E3**）：
+  - 吸收社区修复：`scripts/ota_local_build.py` + `tests/test_ota_local_build.py`。
+- **遥测与功耗验收工具**（**主机测试通过，待真机 E3**）：
+  - `daily_workload.py` 解析 T7.2 **`refus`** 拒绝计数；
+  - 新增 **`scripts/pwr_ablation.py`** 与 [PWR-07-ABLATION.md](docs/porting/PWR-07-ABLATION.md)（L-19 门禁、单变量 A/B）。
+- **阶段 0–2 文档入库**（审计/方案，无真机门禁）：
+  - [PHASE2-PLAN.md](docs/porting/PHASE2-PLAN.md)、[FEATURE-GAP-MATRIX.md](docs/porting/FEATURE-GAP-MATRIX.md)、[COMMUNITY-INTEL.md](docs/porting/COMMUNITY-INTEL.md)、[COMMIT-AUDIT.md](docs/porting/COMMIT-AUDIT.md)、[PHASE0-GATE-REPORT.md](docs/porting/PHASE0-GATE-REPORT.md)、[S0-4-SENSITIVE-SCAN.md](docs/porting/S0-4-SENSITIVE-SCAN.md)、[S0-7-NOTES.md](docs/porting/S0-7-NOTES.md)；
+  - 开工前置：[GPU-PREP.md](docs/porting/GPU-PREP.md)、[HW-ISSUE-PREP.md](docs/porting/HW-ISSUE-PREP.md)、[HW-PR-AUDIT.md](docs/porting/HW-PR-AUDIT.md)、[ORIGIN-DIVERGENCE.md](docs/porting/ORIGIN-DIVERGENCE.md)、[W9-UPSTREAM-PROBE.md](docs/porting/W9-UPSTREAM-PROBE.md)、[ONEPLUS-PORT-CANDIDATES.md](docs/porting/ONEPLUS-PORT-CANDIDATES.md)、[ONEPLUS-REF-REPO.md](docs/porting/ONEPLUS-REF-REPO.md)、[DEV-06-VIRT-FEASIBILITY.md](docs/porting/DEV-06-VIRT-FEASIBILITY.md)；
+  - 专项审计：[PWR-01-PR-AUDIT.md](docs/porting/PWR-01-PR-AUDIT.md)、[PWR-07-ABLATION.md](docs/porting/PWR-07-ABLATION.md)、[PWR-02-REPORT.md](docs/porting/PWR-02-REPORT.md)、[PWR-03-REPORT.md](docs/porting/PWR-03-REPORT.md)、[GPU-06-REPORT.md](docs/porting/GPU-06-REPORT.md)、[SEC-SEP-ANALYSIS.md](docs/porting/SEC-SEP-ANALYSIS.md)、[SEC-01-ECOSYSTEM-MATRIX.md](docs/porting/SEC-01-ECOSYSTEM-MATRIX.md)；
+  - 真机手册：[PHASE1-RUNBOOK.md](docs/porting/PHASE1-RUNBOOK.md)。
+
+### Phase 1 基线（已合入，真机项见上表 / Runbook）
+
 - **Wi-Fi 空闲退避与链路质量上报**：
   - **服务循环空闲退避**：在 `radio off` / STA `down` 时将原先约 8 ms 固定轮询改为 200–1000 ms 阶梯退避（消除约 125 次/秒恒定内核唤醒），扫描/连接/AWDL/重新开射频时零延迟打断；串口逃生开关 `s6 wifi pace on|off`；
   - **802.11 链路质量上报**：接入 `ifnet_set_link_quality`（修复 Link Quality 恒为 off 导致 apsd/iCloud 可能不连接的问题），关联期间每 5 秒刷新信标 RSSI。
@@ -21,7 +50,7 @@
   - **解禁 `cryptexd`**：内核内置 `deny-exec` 收窄为仅 `/usr/libexec/mobileactivationd`；新装用户在 data seed 自动写入 `launchd` `disabled.plist`，存量用户升级后可一次性执行 `tools/tablet/disable-mobileactivationd.sh`。
 - **构建与文档**：
   - **Apple 版本锁定**：新增 `pins/apple.lock.toml`，`build_shngroot` / `build-opd2515-drivers` 改走统一 loader 与 `--verify-pins` 自检；
-  - **文档与提交对齐**：`UNIXNU_COMMIT` 在 `setup_build.sh` 与构建文档中对齐 `3af1880`；`README` / `README_EN` 新增「系统服务支持状态」表；`UPGRADE_GUIDE` 补充升级后一次性操作说明。
+  - **文档与提交对齐**：`README` / `README_EN` 新增「系统服务支持状态」表；`UPGRADE_GUIDE` 补充升级后一次性操作说明。（**注意**：`UNIXNU_COMMIT` 已在 Phase 2 启动批提升至 **`15ed6ae`**，见上表。）
 
 ---
 
