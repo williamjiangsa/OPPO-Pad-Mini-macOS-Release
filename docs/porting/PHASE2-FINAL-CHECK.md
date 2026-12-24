@@ -17,7 +17,7 @@
 | 核查项 | 结论 |
 |---|---|
 | 一① 各工人提交是否都在 | ✅ **完整**（修补了一处：C 的合并原处于冲突未提交状态，补成真正的 merge commit，C 的 11 个提交现已成为 HEAD 祖先） |
-| 一② `preflight_audit.py` 登记表冲突 | ✅ **已修**（双方意图全保留，6 条新登记；39 条零重复、零丢失，常量与源文件齐全） |
+| 一② `preflight_audit.py` 登记表冲突 | ✅ **已修**（双方意图全保留，6 条新登记；45 条零重复、零丢失，常量与源文件齐全） |
 | 二 门禁实跑 | ✅ **三项全绿**：hygiene `0 error`、preflight `--no-cache` **84 passed / 1 skipped**、`--verify-pins` **19/19** |
 | 三① `UNIXNU_COMMIT` 三处一致 | ✅ **一致**（均 `15ed6ae`）；顺手修正 `BASELINE.md` 里"pins/ 仅含 apple.lock.toml"的过期表述 |
 | 三② CHANGELOG 后半批 | ✅ **已补全**（新增 10 组条目，统一标「主机测试通过，待真机 E3」；并修正一处错误的补丁文件名） |
@@ -45,7 +45,7 @@
 |---|---|
 | 冲突标记残留 | **0**（`grep '^<<<<<<<\|^=======$\|^>>>>>>>'` 零命中） |
 | Python 语法 | `ast.parse` **OK** |
-| 登记表条目数 | **39** |
+| 登记表条目数 | **45**（C 收尾 AST 复扫当前 `cpp_suites` 条目数；B 原计数按当时局部口径记录，最终以本合并树复扫为准） |
 | 重复条目 | **0**（`Counter` 全量扫描 + 全文件 label 去重扫描均无） |
 | 任务书要求的 9 项是否齐全 | ✅ 见下表 |
 
@@ -265,7 +265,16 @@ Phase 2 段原只写到「OTA IPSW Range 校验」，**后半批缺失**。本�
 #### 剩余风险
 
 - GPU-05 仍是 E1 静态审查 + patch-stack apply 验证；不得据此开启任何新默认值。
-- 当前 worktree 处于 B 并入后的批量 staged changes 状态；后续按最新指令提交全部 staged 改动，并在提交后复跑 Gate C / hygiene 回填本节下方。
+- B 并入后的 staged changes 已按最新指令本地提交为 `e32b0285f62e1b52da72a8602a43eab00e1f2f04`；提交后复跑 Gate C / hygiene 的结果见 §4.4。
+
+### 4.4 C 收尾门禁实跑（提交 `e32b0285f62e1b52da72a8602a43eab00e1f2f04` 后回填）
+
+| 门禁 | 命令 | 结果 | 红项 / 需要处理 |
+|---|---|---|---|
+| PR 卫生 | `python3 scripts/check_pr_hygiene.py --base origin/main --head HEAD` | ✅ **PASSED**：`0 errors, 12 warning(s)`；`changed=263`，`run_gate_c=True` | **无红项**。12 warnings 均为高影响路径或子系统面过宽提醒：`.github/workflows/installer-image.yml`、`AGENTS.md`、`board/opd2515/board.toml`、`releases/SHA256SUMS.txt`、`releases/THIRD_PARTY_NOTICES.md`、4 个 `releases/companion/*.tar.zst`、`opd-hw-check`、`scripts/preflight_audit.py`，以及「单 PR 触及 9 个硬件驱动子系统」批量合并提醒 |
+| 预检 Gate C | `python3 scripts/preflight_audit.py --public --gate-c-only --no-cache` | ✅ **ALL PRE-FLIGHT GATES PASSED (100% GREEN)**：`SUMMARY: 84 passed (0 cached), 1 skipped` | **无红项**。唯一 skip 为 `kbd_rime_host_test`：`librime headers not found; set RIME_PREFIX or install librime`，属本机环境缺依赖，不是改动失败；不视为红项 |
+
+**结论**：本次终检收尾提交 `e32b0285f62e1b52da72a8602a43eab00e1f2f04` 后，PR hygiene 与 Gate C 均无红项；无需额外改码。本文 §4.3 已把 UniXNU `opd2515-gpu05 @1ca41c1`、`opd2515-pipe2` 删除与 AdrenoMetal `88587d8` 写入外仓终态；`opd2515-gpu05` 后续仍禁止 push / 部署，直至完成构建机与真机 E3 验证。
 
 ---
 
