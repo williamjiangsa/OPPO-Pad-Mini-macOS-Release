@@ -736,6 +736,9 @@ static volatile uint32_t gPenCmdHead     = 0;
 static volatile uint32_t gPenCmdTail     = 0;
 static int32_t           gStylusAmpScratch[48] = {};
 static opd2515_stylus::StylusFilter gStylusFilter{};
+// #99: 0 = legacy 3-frame lift (~25 ms @ 120 Hz). N = time-window hold in ms.
+static volatile uint32_t gStylusLiftMs = 0u;
+static volatile uint32_t gStylusIgnoreInvalid = 0u; // 1 = 7cd482ef: !valid does not miss
 static volatile uint64_t gStylusLastAbs  = 0;
 static volatile uint32_t gStylusValidCnt = 0;
 static volatile uint32_t gStylusEmitCnt  = 0;
@@ -1041,7 +1044,9 @@ static int opd2515TouchUsbconCmd(const char *line) {
             "  touch m0/mgo ...             - staged 1..5-finger 120Hz multi-drag (hid/gest[+])\r\n"
             "  touch ioreg | syncuuid       - dump/sync HID IORegistry\r\n"
             "  touch dump | icinfo | cmddb  - dump touch/frame/cmd, ic_info, cmd-db\r\n"
-            "  touch spi r/w | cmd | rpmh | reset\r\n");
+            "  touch spi r/w | cmd | rpmh | reset\r\n"
+            "  touch styluslift <0|ms>      - 0=3-frame (~25ms @120Hz), 1..200=time-window ms\r\n"
+            "  touch stylusinv <0|1>        - 1=ignore !valid frames (7cd482ef, no miss)\r\n");
         return 1;
     }
     int32_t val = 0;
@@ -1219,6 +1224,23 @@ static int opd2515TouchUsbconCmd(const char *line) {
             gTargetPeriodUs = 1000000u / static_cast<uint32_t>(val);
         }
         sm8845_usbcon_printf("\r\n[touch] target_us=%u (~%u Hz)\r\n", gTargetPeriodUs, gTargetPeriodUs ? (1000000u / gTargetPeriodUs) : 0u);
+        return 1;
+    }
+    if (strncmp(arg, "styluslift", 10) == 0 && parseIntArg(arg + 10, &val)) {
+        const uint32_t parsed = opd2515_stylus::parseStylusLiftMsWrite(val);
+        if (parsed == 0xffffffffu) {
+            sm8845_usbcon_printf("\r\n[touch] styluslift: 0 or 1..%u ms\r\n", opd2515_stylus::kStylusLiftHoldMsMax);
+            return 1;
+        }
+        __atomic_store_n(&gStylusLiftMs, parsed, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[touch] styluslift=%u (%s)\r\n", parsed,
+                             parsed == 0u ? "3-frame legacy ~25ms@120Hz" : "time-window ms");
+        return 1;
+    }
+    if (strncmp(arg, "stylusinv", 9) == 0 && parseIntArg(arg + 9, &val)) {
+        const uint32_t on = (val != 0) ? 1u : 0u;
+        __atomic_store_n(&gStylusIgnoreInvalid, on, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[touch] stylusinv=%u (ignore !valid as miss)\r\n", on);
         return 1;
     }
     if (strncmp(arg, "spi_sleep", 9) == 0 && (arg[9] == '\0' || arg[9] == ' ' || arg[9] == '\t')) {
@@ -2397,7 +2419,15 @@ void touchBringupThread(void *, wait_result_t) {
                     gStylusValidCnt = gStylusValidCnt + 1u;
                     gStylusLastAbs = captureAbs;
                 }
-                if (opd2515_stylus::filterStylusSample(gStylusFilter, raw, filt)) {
+                opd2515_stylus::StylusLiftCfg liftCfg = opd2515_stylus::kStylusLiftLegacyCfg;
+                liftCfg.holdMs = __atomic_load_n(&gStylusLiftMs, __ATOMIC_ACQUIRE);
+                liftCfg.ignoreInvalid = __atomic_load_n(&gStylusIgnoreInvalid, __ATOMIC_ACQUIRE);
+                if (liftCfg.holdMs > 0u) {
+                    uint64_t ns = 0ULL;
+                    absolutetime_to_nanoseconds(captureAbs, &ns);
+                    liftCfg.nowMs = ns / 1000000ULL;
+                }
+                if (opd2515_stylus::filterStylusSample(gStylusFilter, raw, filt, liftCfg)) {
                     uint8_t fl = 0u;
                     if (filt.inRange) {
                         fl |= opd2515_stylus::kFlagInRange;
@@ -2645,6 +2675,26 @@ extern "C" void opd2515_touch_get_hwmon(uint8_t *outReady, uint32_t *outMode,
     if (outSpiErr) *outSpiErr = static_cast<uint32_t>(gTouchSpiErr);
     if (outSpiKhz) *outSpiKhz = static_cast<uint32_t>(gSpiActiveKhz);
     if (outPalmRejects) *outPalmRejects = static_cast<uint32_t>(gPalmRejects);
+}
+
+extern "C" uint32_t opd2515_stylus_lift_ms(void) {
+    return __atomic_load_n(&gStylusLiftMs, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2515_stylus_lift_set_ms(uint32_t ms) {
+    if (opd2515_stylus::parseStylusLiftMsWrite(static_cast<int>(ms)) == 0xffffffffu) return -1;
+    __atomic_store_n(&gStylusLiftMs, ms, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" uint32_t opd2515_stylus_ignore_invalid(void) {
+    return __atomic_load_n(&gStylusIgnoreInvalid, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2515_stylus_ignore_invalid_set(uint32_t on) {
+    if (on > 1u) return -1;
+    __atomic_store_n(&gStylusIgnoreInvalid, on, __ATOMIC_RELEASE);
+    return 0;
 }
 
 extern "C" uint32_t opd2515_touch_get_pen_uplink(uint8_t out[32], uint32_t *outLen) {

@@ -29,6 +29,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "Opd2515Tfa9866Proto.h"
+#include "Opd2515PeriphSleep.h"
 
 extern "C" {
 #include "qcom/QcomGlink.h"
@@ -278,6 +279,7 @@ enum CmdKind : uint32_t {
     kCmdDpAudioStatus = 31,
     kCmdDpAudioBeep   = 32,
     kCmdDpAudioStop   = 33,
+    kCmdTfaS2idleResume = 34, // PWR-05: runTfaInit + unmute after real freeze
 };
 constexpr uint32_t kCmdRingCap   = 16u;
 IOSimpleLock *gCmdLock           = nullptr;
@@ -1628,6 +1630,7 @@ struct AudioPipeState {
 
     // Continuous playback pump
     volatile uint32_t running = 0;
+    volatile uint32_t s2idlePause = 0; // PWR-05: hold pump; NEVER GRAPH_STOP (L-19)
     uint8_t slotBusy[kAudioSlots] = {};
     uint32_t nextSlot = 0;
     uint32_t inFlight = 0;
@@ -2146,6 +2149,9 @@ void audioSampleI2sClocks() {
 }
 
 void audioPumpTick() {
+    if (__atomic_load_n(&gAud.s2idlePause, __ATOMIC_ACQUIRE)) {
+        return;
+    }
     if (!__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || !gAud.playStarted || !gAud.mapHandle || !gGprChan || !gGprUp) {
         return;
     }
@@ -3390,6 +3396,10 @@ void rprocThread(void *, wait_result_t) {
         case kCmdTfaInit:     runTfaInit(); break;
         case kCmdTfaUp:       runTfaPower(true); break;
         case kCmdTfaDown:     runTfaPower(false); break;
+        case kCmdTfaS2idleResume:
+            runTfaInit();
+            runTfaPower(true);
+            break;
         case kCmdTfaRst:      runTfaResetOp(); break;
         case kCmdAudioProbe:  runAudioGraphProbe(); break;
         case kCmdAudioStart:  (void)runAudioStart(); break;
@@ -4229,6 +4239,26 @@ extern "C" void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *
     if (out_sent)  *out_sent  = gDpAud.writesSent;
     if (out_done)  *out_done  = gDpAud.writesDone;
     if (out_errs)  *out_errs  = gDpAud.writeErrs;
+}
+
+extern "C" void opd2515_audio_s2idle_pause(void) {
+    __atomic_store_n(&gAud.s2idlePause, 1u, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2515_audio_s2idle_resume(int reset_inflight) {
+    if (reset_inflight) {
+        // #103: freeze drops GLINK TX completions; refill from a clean inFlight=0.
+        bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
+        gAud.inFlight = 0;
+        gAud.nextSlot = 0;
+    }
+    __atomic_store_n(&gAud.s2idlePause, 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2515_tfa_s2idle_resume(void) {
+    if (enqueueCmd(kCmdTfaS2idleResume)) {
+        wakeWorker(kEvCmd);
+    }
 }
 
 extern "C" void opd2515_rproc_init(void) {

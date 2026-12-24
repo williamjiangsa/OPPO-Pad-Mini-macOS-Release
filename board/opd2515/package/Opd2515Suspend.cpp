@@ -4,8 +4,10 @@
 // Default-off: opd-sleep-en=0 keeps the 45s HID keepalive and never auto-runs
 // the sequencer. opd-sleep-en=1 attaches IOPMrootDomain sleep/wake interest
 // (same hook AWDL uses) and maps WillSleep → suspend_go(), wake → cancel.
+// That still FAKE-sleeps until `s6 sleep on` sets platform_live (PWR-03).
 //
 // Serial:
+//   s6 sleep on|off|status — Hot-Toggle 0048 s2idle core (default OFF)
 //   pm suspendlist         — registered drivers + off-order
 //   pm suspend dryrun      — prepare + cancel rollback, never off()
 //   pm sleep status        — opd-sleep-en / interest / last sleep+wake
@@ -13,8 +15,12 @@
 //   pm suspend status      — alias
 #include "Opd2515Suspend.h"
 #include "Opd2515SuspendProto.h"
+#include "Opd2515S2idleProto.h"
 #include "Opd2515NetProto.h"
 #include "Opd2515PlatformSleep.h"
+#include "Opd2515PeriphSleep.h"
+#include "Opd2515PeriphSleepProto.h"
+#include "Opd2515Usb.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -35,6 +41,8 @@ uint32_t sm8845_usbcon_s2idle_busy(void);
 }
 
 using namespace opd2515_suspend;
+using namespace opd2515_s2i;
+using namespace opd2515_periph_sleep;
 
 namespace {
 
@@ -55,7 +63,7 @@ static volatile uint32_t gPending = 0u;
 static volatile uint32_t gSleepEn = 0u;
 static volatile uint32_t gInterestOn = 0u;
 static volatile uint32_t gInterestTries = 0u;
-// 0 until the SS3 stub in opd2515_enter_platform_sleep is replaced.
+// 0 until `s6 sleep on`. opd-sleep-en alone does not set this.
 static volatile uint32_t gPlatformLive = 0u;
 
 static volatile uint32_t gLastSleepMsg = 0u;
@@ -80,6 +88,7 @@ int conOff(void *) {
     const int started = opd2515_net_sus::beginOff(gConSus);
     if (started < 0) return started;
     sm8845_usbcon_set_s2idle(1);
+    opd2515_usb_on_usbcon_s2idle(1);
     (void)opd2515_net_sus::drainTick(gConSus, 0u, 0u);
     (void)opd2515_net_sus::markGated(gConSus);
     sm8845_usbcon_printf("[usbcon] s2idle OFF (poll %s)\r\n",
@@ -92,8 +101,30 @@ int conOn(void *) {
     if (need == 0) return 0;
     sm8845_usbcon_set_s2idle(0);
     opd2515_net_sus::finishOn(gConSus);
+    opd2515_usb_on_usbcon_s2idle(0);
     sm8845_usbcon_printf("[usbcon] s2idle ON (4ms poll restored)\r\n");
     return 0;
+}
+
+int periphPrepare(void *) {
+    return opd2515_periph_sleep_prepare();
+}
+int periphOff(void *) {
+    return opd2515_periph_sleep_off();
+}
+int periphOn(void *) {
+    return opd2515_periph_sleep_on();
+}
+
+void registerPeriphContract() {
+    static volatile uint32_t sReg = 0u;
+    if (__atomic_exchange_n(&sReg, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    static const Opd2515PowerDriver kDrv = {
+        "periph", kOpdPrioAudio, 1u, periphPrepare, periphOff, periphOn, nullptr
+    };
+    const int rc = opd2515_power_register(&kDrv);
+    sm8845_usbcon_printf("[periph] power contract register rc=%d (prio=%u, default OFF)\r\n",
+                         rc, kOpdPrioAudio);
 }
 
 void registerConsoleContract() {
@@ -122,35 +153,10 @@ void queueCmd(uint32_t bits);
 } // namespace
 
 extern "C" int opd2515_enter_platform_sleep(void) {
-    // =====================================================================
-    // STUB — Phase C does NOT idle the SoC. Keep gPlatformLive = 0 so
-    // suspend_go() fake-sleeps (prepare/off → immediate Resuming) instead
-    // of treating this 0-return as a real s2idle stay.
-    //
-    // Next owner (LPM / PSCI, patch 0014) must replace this body AND call
-    // opd2515_suspend_set_platform_live(1) with:
-    //
-    //   1. Watchdog: stop feeding any CPU-local timer. CX collapse makes
-    //      SoC timer IRQs unreachable — this is onepluspad's #1 s2idle
-    //      footgun. Arm a PMIC RTC alarm (Opd2515Rtc) as the only feed
-    //      and as a deadman to resume if wake sources fail.
-    //   2. Park application CPUs; keep ONE boot CPU in a low-rate poll of
-    //      wake sources. First wake sources: power button + hall lid.
-    //      USB / volume / keyboard exist on onepluspad but stay OFF until
-    //      those drivers join the contract.
-    //   3. Deliver PSCI CPU_SUSPEND SS3 using patch 0014's *manual* path
-    //      only (`opd2515_psci_idle_set_mode(3)` / `pm idle ss3`).
-    //      State id is OPD2515 `0x0200b354` (live.dts), NOT onepluspad's
-    //      `0x0200c354`. Do NOT auto-enable SS3. SMC #0 (not HVC/Gunyah).
-    //   4. On wake: return 0 so the sequencer enters Resuming and calls
-    //      on() in reverse off-order. Return <0 to force the same resume
-    //      path but with a platform fail record.
-    //
-    // UFS must already be off (priority band kOpdPrioStorage) before any
-    // RPMh MC0/SH0 vote is dropped — DDR <16.5 GB/s with live UFS DMA
-    // corrupts APFS hashes (HARDWARE_REFERENCE.md:16).
-    // =====================================================================
-    return 0;
+    // PWR-03: sequencer already ran prepare/off (UFS AHIT=0→UIC, usbcon, T1/T6
+    // stay as IOKit coordination). PlatformSleep settle + patch 0048 freeze.
+    // Default OFF: without `s6 sleep on`, platform_live=0 and seqRun skips this.
+    return opd2515_platform_sleep_enter();
 }
 
 namespace {
@@ -225,8 +231,10 @@ void dumpSleepStatus() {
     const uint32_t live = __atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE);
     const uint8_t skip = seqComputeSkipPlatform(gSeq.n, static_cast<uint8_t>(live ? 1u : 0u));
     sm8845_usbcon_printf(
-        "\r\n[pm] sleep status: opd-sleep-en=%u interest=%u n=%u platform_live=%u skip=%u state=%s\r\n",
-        en, interest, gSeq.n, live, skip, seqStateName(gSeq.state));
+        "\r\n[pm] sleep status: opd-sleep-en=%u interest=%u n=%u platform_live=%u "
+        "s2i_core=%u skip=%u state=%s\r\n",
+        en, interest, gSeq.n, live, opd2515_platform_sleep_core_on(), skip,
+        seqStateName(gSeq.state));
     sm8845_usbcon_printf(
         "[pm] sleep last: sleep_msg=0x%x sleep_ms=%llu wake_msg=0x%x wake_ms=%llu "
         "go_rc=%d go_n=%u wake_n=%u end=%s fake_warn=%u\r\n",
@@ -259,7 +267,7 @@ int runGoLocked() {
         __atomic_fetch_add(&gFakeWarnN, 1u, __ATOMIC_RELAXED);
         sm8845_usbcon_printf(
             "\r\n[pm] sleep FAKE: n=%u platform_live=%u — prepare/off then immediate resume "
-            "(enterPlatformSleep still stub or no drivers; will not hang)\r\n",
+            "(need `s6 sleep on` and registered drivers; will not hang)\r\n",
             gSeq.n, live);
     }
     return seqRun(gSeq, false);
@@ -268,6 +276,7 @@ int runGoLocked() {
 void runGo() {
     const int rc = runGoLocked();
     __atomic_store_n(&gLastGoRc, rc, __ATOMIC_RELEASE);
+    opd2515_platform_sleep_resume_done();
     sm8845_usbcon_printf(
         "\r\n[pm] sleep go: rc=%d state=%s end=%s skip=%u prepared=%u offed=%u resumed=%u\r\n",
         rc, seqStateName(gSeq.state), seqEndName(gSeq.endReason), gSeq.skipPlatform,
@@ -317,6 +326,35 @@ int cmdSuspend(const char *line) {
     return 0;
 }
 
+int handleS6Sleep(const char *arg) {
+    const uint8_t tok = parseS6SleepArg(arg);
+    if (tok == kS6SleepBad) {
+        sm8845_usbcon_printf("\r\n[s6] sleep: unknown; try 's6 sleep on|off|status'\r\n");
+        return 1;
+    }
+    if (tok == kS6SleepOn) {
+        __atomic_store_n(&gSleepEn, 1u, __ATOMIC_RELEASE);
+        opd2515_platform_sleep_set_core(1u);
+        __atomic_store_n(&gPlatformLive, 1u, __ATOMIC_RELEASE);
+        tryRegisterInterest();
+        scheduleInterestRetry();
+        sm8845_usbcon_printf(
+            "\r\n[s6] sleep ON (platform_live=1 s2i_core=1 opd-sleep-en=1; "
+            "UFS AHIT=0→UIC already on sequencer off(); SS3 still opd-ss3-en)\r\n");
+        return 1;
+    }
+    if (tok == kS6SleepOff) {
+        seqRequestCancel(gSeq);
+        __atomic_store_n(&gPlatformLive, 0u, __ATOMIC_RELEASE);
+        opd2515_platform_sleep_set_core(0u);
+        __atomic_store_n(&gSleepEn, 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[s6] sleep OFF (platform_live=0; next go is FAKE)\r\n");
+        return 1;
+    }
+    dumpSleepStatus();
+    return 1;
+}
+
 } // namespace
 
 extern "C" void opd2515_suspend_init(void) {
@@ -334,6 +372,7 @@ extern "C" void opd2515_suspend_init(void) {
                              __atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE));
         opd2515_platform_sleep_init();
         registerConsoleContract();
+        registerPeriphContract();
     }
     if (!gWork) gWork = thread_call_allocate(onWork, nullptr);
     if (gWork) {
@@ -368,6 +407,7 @@ extern "C" int opd2515_suspend_go(void) {
     if (!gInited) opd2515_suspend_init();
     const int rc = runGoLocked();
     __atomic_store_n(&gLastGoRc, rc, __ATOMIC_RELEASE);
+    opd2515_platform_sleep_resume_done();
     return rc;
 }
 
@@ -391,4 +431,56 @@ extern "C" uint32_t opd2515_suspend_sleep_enabled(void) {
 
 extern "C" void opd2515_suspend_set_platform_live(uint32_t live) {
     __atomic_store_n(&gPlatformLive, live ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" uint32_t opd2515_suspend_platform_live(void) {
+    return __atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2515_periph_sleep_prepare(void) {
+    return 0;
+}
+
+extern "C" int opd2515_periph_sleep_off(void) {
+    const uint8_t armed = periphArmed(
+        static_cast<uint8_t>(__atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE) ? 1u : 0u));
+    if (!armed) return 0;
+    opd2515_wifi_s2idle_quiesce();
+    opd2515_bt_s2idle_set(1u);
+    opd2515_audio_s2idle_pause();
+    sm8845_usbcon_printf("[periph] s2idle OFF (wifi hold + bt rx pause + audio pump pause; no GRAPH_STOP)\r\n");
+    return 0;
+}
+
+extern "C" int opd2515_periph_sleep_on(void) {
+    const uint8_t armed = periphArmed(
+        static_cast<uint8_t>(__atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE) ? 1u : 0u));
+    const int froze = static_cast<int>(opd2515_platform_sleep_did_freeze());
+    opd2515_bt_s2idle_set(0u);
+    opd2515_audio_s2idle_resume(froze);
+    opd2515_wifi_s2idle_resume(froze);
+    if (armed) {
+        sm8845_usbcon_printf("[periph] s2idle ON (bt rx + wifi pace restored, froze=%d)\r\n", froze);
+    }
+    return 0;
+}
+
+extern "C" void opd2515_periph_sleep_resume_hooks(void) {
+    const uint8_t armed = periphArmed(
+        static_cast<uint8_t>(__atomic_load_n(&gSleepEn, __ATOMIC_ACQUIRE) ? 1u : 0u),
+        static_cast<uint8_t>(__atomic_load_n(&gPlatformLive, __ATOMIC_ACQUIRE) ? 1u : 0u));
+    if (!armed) return;
+    opd2515_tfa_s2idle_resume();
+    sm8845_usbcon_printf("[periph] resume_done: TFA init+unmute (0x34=0x0210, 0x35=0x0211)\r\n");
+}
+
+extern "C" uint32_t opd2515_suspend_cancel_latched(void) {
+    return gSeq.cancelReq ? 1u : 0u;
+}
+
+extern "C" int opd2515_suspend_handle_s6_sleep(const char *arg) {
+    if (!gInited) opd2515_suspend_init();
+    return handleS6Sleep(arg);
 }

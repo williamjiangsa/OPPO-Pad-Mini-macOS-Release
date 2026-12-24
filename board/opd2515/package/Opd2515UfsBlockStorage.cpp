@@ -39,6 +39,10 @@ int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
 uint32_t sm8845_ufs_get_inflight(void);
 void sm8845_ufs_set_gated(int on);
 uint32_t sm8845_ufs_get_gate_waiters(void);
+int sm8845_ufs_ah8_set_ms(uint32_t ms);
+uint32_t sm8845_ufs_ah8_get_ms(void);
+uint32_t sm8845_ufs_ah8_get_ahit(void);
+int sm8845_ufs_ah8_s2idle_hold(int on);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 int sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int sm8845_ufs_esp_rw_active(void);
@@ -167,10 +171,8 @@ int ufsUicHiber(bool enter) {
     return rc;
 }
 
-void ufsAhitSetMs(uint32_t ms) {
-    if (!ufsHcMap()) return;
-    ufsHcWr(opd2515_ufs_sus::kRegAhit, opd2515_ufs_sus::ahitEncodeMs(ms));
-}
+// AHIT is programmed only by sm8845_ufs_ah8_* (patch 0047): DBR wait + CAP check.
+// IOKit used to pulse AHIT=1 ms here; that mixed Auto-H8 with software UIC.
 
 int ufsPowerPrepare(void *) {
     if (!gUfsSusLock) return 0;
@@ -213,7 +215,12 @@ int ufsPowerOff(void *) {
         IOSleep(1);
     }
 
-    ufsAhitSetMs(1u); // Auto-Hibern8 1 ms idle (JESD223D AHIT @ +0x18)
+    // Connected-idle AH8 (PWR-02) and software UIC must not be armed together.
+    // Force AHIT=0 (0047 waits UTRLDBR==0) then DME_HIBER_ENTER.
+    if (sm8845_ufs_ah8_s2idle_hold(1) != 0) {
+        sm8845_usbcon_printf("[ufs] s2idle OFF AHIT=0 DBR wait failed — cancel, not quiesced\r\n");
+        return -1;
+    }
     if (ufsUicHiber(true) != 0) {
         sm8845_usbcon_printf("[ufs] s2idle OFF HIBER_ENTER failed — cancel\r\n");
         return -1;
@@ -221,7 +228,7 @@ int ufsPowerOff(void *) {
     IOLockLock(gUfsSusLock);
     const int q = opd2515_ufs_sus::markQuiesced(gUfsSus);
     IOLockUnlock(gUfsSusLock);
-    sm8845_usbcon_printf("[ufs] s2idle OFF quiesced=%d (AHIT+DME_HIBER_ENTER; no IO)\r\n", q);
+    sm8845_usbcon_printf("[ufs] s2idle OFF quiesced=%d (AHIT=0 then DME_HIBER_ENTER; no IO)\r\n", q);
     return (q < 0) ? -1 : 0;
 }
 
@@ -234,9 +241,9 @@ int ufsPowerOn(void *) {
     IOLockUnlock(gUfsSusLock);
     if (need == 0) return 0;
     if (wasH8) {
-        ufsAhitSetMs(0u);
         (void)ufsUicHiber(false); // DME_HIBER_EXIT 0x18, same as probe try_hiber_exit
     }
+    (void)sm8845_ufs_ah8_s2idle_hold(0); // restore connected-idle AH8 if the hot-toggle is on
     IOLockLock(gUfsSusLock);
     opd2515_ufs_sus::finishOn(gUfsSus);
     IOLockWakeup(gUfsSusLock, &gUfsSusEvt, false);

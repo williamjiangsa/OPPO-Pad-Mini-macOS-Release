@@ -1,0 +1,270 @@
+# PWR-02: UFS 4.0 Auto-Hibern8 connected-idle rail (AHIT 10 ms / 0x0c0a).
+#
+# Writes REG_AHIT only from sm8845_ufs.c: wait UTRLDBR==0 && inflight==0
+# before and after, check CAP.AUTOH8 + HCLKDIV, serialize run_cmd_slot.
+# Default OFF (want_ms=0). Hot-toggle: `ufs ah8 on|off|<ms>` /
+# kern.opd2515.ufs_ah8_ms. s2idle must sm8845_ufs_ah8_s2idle_hold(1)
+# (AHIT=0) before software UIC; hold(0) restores the requested timer.
+#
+# Patch number 0047: 0043-0046 are already taken locally (sched / usbcon
+# pacing / UFS s2idle gate / usbcon s2idle). Do not reuse those numbers.
+#
+# Keep timer/timeout constants in sync with Opd2515UfsProto.h.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -51,6 +51,10 @@ int sm8845_ufs_esp_write_blocks(uint64_t rel_lba, uint32_t count, const void *sr
+ int sm8845_ufs_esp_sync(void);
+ void sm8845_ufs_set_gated(int on);
+ uint32_t sm8845_ufs_get_gate_waiters(void);
++int sm8845_ufs_ah8_set_ms(uint32_t ms);
++uint32_t sm8845_ufs_ah8_get_ms(void);
++uint32_t sm8845_ufs_ah8_get_ahit(void);
++int sm8845_ufs_ah8_s2idle_hold(int on);
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -59,6 +63,7 @@ uint32_t sm8845_ufs_get_gate_waiters(void);
+ /* UFSHCI standard register offsets */
+ #define REG_CAP             0x00u
+ #define REG_VER             0x08u
++#define REG_AHIT            0x18u
+ #define REG_IS              0x20u
+ #define REG_IE              0x24u
+ #define REG_HCS             0x30u
+@@ -75,6 +80,7 @@ uint32_t sm8845_ufs_get_gate_waiters(void);
+ #define REG_UCMDARG1        0x94u
+ #define REG_UCMDARG2        0x98u
+ #define REG_UCMDARG3        0x9cu
++#define REG_HCLKDIV         0xfcu /* Qualcomm vendor; PWR-02 read-only AH8 check */
+ #define REG_MEM_CFG         0x300u
+ 
+ #define IS_UTRCS            (1u << 0)
+@@ -88,6 +94,7 @@ uint32_t sm8845_ufs_get_gate_waiters(void);
+ #define HCS_DP              (1u << 0)
+ #define HCS_UTRLRDY         (1u << 1)
+ #define HCS_UCRDY           (1u << 3)
++#define CAP_AUTOH8          (1u << 23)
+ #define UIC_DME_GET         0x01u
+ #define UIC_DME_HIBER_EXIT  0x18u
+ #define WLUN_UFS_DEVICE     OPD_UFS_WLUN_DEVICE
+@@ -171,6 +178,19 @@ static volatile uint32_t g_ufs_gated;
+ static volatile uint32_t g_ufs_gate_waiters;
+ static volatile uint32_t g_ufs_gate_timeouts;
+ static int g_ufs_gate_event;
++static volatile uint32_t g_ufs_ah8_want_ms; /* 0 = OFF (Hot-Toggle default) */
++static volatile uint32_t g_ufs_ah8_hold;    /* 1 = s2idle forced AHIT=0 */
++static volatile uint32_t g_ufs_ah8_prog;    /* 1 = serialize run_cmd_slot */
++static int g_ufs_ah8_evt;
++static volatile uint32_t g_ufs_ah8_ok;
++static volatile uint32_t g_ufs_ah8_fail_dbr;
++static volatile uint32_t g_ufs_ah8_fail_cap;
++static volatile uint32_t g_ufs_ah8_fail_clk;
++static volatile uint32_t g_ufs_ah8_fail_ucrdy;
++static volatile uint32_t g_ufs_ah8_fail_bus;
++static volatile uint32_t g_ufs_ah8_fail_range;
++static volatile uint32_t g_ufs_ah8_after_warn;
++static volatile uint32_t g_ufs_ah8_prog_timeouts;
+ 
+ static inline uint32_t
+ rd32(vm_offset_t a)
+@@ -732,6 +752,33 @@ ufs_wait_ungated(void)
+ 	__atomic_fetch_sub(&g_ufs_gate_waiters, 1u, __ATOMIC_RELAXED);
+ }
+ 
++/* Park while AHIT is being programmed. 2 s cap then proceed (anti-deadlock).
++ * Timeouts are counted; proceeding during a write is a residual race, not a drop. */
++#define UFS_AH8_PROG_WAIT_US 2000000ULL
++
++static void
++ufs_wait_ah8_prog(void)
++{
++	uint64_t t0;
++	if (__atomic_load_n(&g_ufs_ah8_prog, __ATOMIC_SEQ_CST) == 0u) {
++		return;
++	}
++	t0 = now_us();
++	while (__atomic_load_n(&g_ufs_ah8_prog, __ATOMIC_SEQ_CST) != 0u) {
++		uint64_t elapsed = now_us() - t0;
++		if (elapsed >= UFS_AH8_PROG_WAIT_US) {
++			uint32_t n = __atomic_fetch_add(&g_ufs_ah8_prog_timeouts, 1u, __ATOMIC_RELAXED) + 1u;
++			ufs_log("ah8 prog wait timeout %llu us (n=%u) — proceed (anti-deadlock)\n",
++			    elapsed, n);
++			sm8845_usbcon_printf("[ufs] ah8 prog wait timeout %lluus n=%u — proceed\r\n",
++			    elapsed, n);
++			break;
++		}
++		assert_wait_timeout(&g_ufs_ah8_evt, THREAD_UNINT, 1, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
+ static const char *
+ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
+@@ -740,6 +787,7 @@ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp,
+ 	 * Must run BEFORE g_ufs_read_active++ / ufsPreReadDdrBoost().
+ 	 */
+ 	ufs_wait_ungated();
++	ufs_wait_ah8_prog();
+ 	if (c->read) {
+ 		__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
+ 		void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
+@@ -1573,6 +1621,134 @@ sm8845_ufs_get_gate_waiters(void)
+ 	return __atomic_load_n(&g_ufs_gate_waiters, __ATOMIC_RELAXED);
+ }
+ 
++/* Keep in sync with board/opd2515/package/Opd2515UfsProto.h kAh8Dbr* */
++#define UFS_AH8_DBR_BEFORE_US 500000ULL
++#define UFS_AH8_DBR_AFTER_US    10000ULL
++#define UFS_AH8_TIMER_MASK        0x3FFu
++
++static int
++ufs_ah8_wait_dbr(uint64_t timeout_us, int before)
++{
++	uint64_t t0 = now_us();
++	for (;;) {
++		uint32_t dbr = rd32(g_hc + REG_UTRLDBR);
++		uint32_t inf = sm8845_ufs_get_inflight();
++		if (dbr == 0u && inf == 0u) {
++			return 0;
++		}
++		if ((now_us() - t0) >= timeout_us) {
++			if (before) {
++				__atomic_fetch_add(&g_ufs_ah8_fail_dbr, 1u, __ATOMIC_RELAXED);
++			} else {
++				__atomic_fetch_add(&g_ufs_ah8_after_warn, 1u, __ATOMIC_RELAXED);
++			}
++			ufs_log("ah8 DBR wait timeout dbr=%#x inf=%u before=%d\n", dbr, inf, before);
++			return -16;
++		}
++		assert_wait_timeout(&g_ufs_ah8_evt, THREAD_UNINT, 1, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static int
++ufs_ah8_program_raw(uint32_t ahit)
++{
++	int rc;
++
++	if (!g_hc) {
++		return (ahit == 0u) ? 0 : -19;
++	}
++	__atomic_store_n(&g_ufs_ah8_prog, 1u, __ATOMIC_SEQ_CST);
++	rc = ufs_ah8_wait_dbr(UFS_AH8_DBR_BEFORE_US, 1);
++	if (rc != 0) {
++		__atomic_store_n(&g_ufs_ah8_prog, 0u, __ATOMIC_SEQ_CST);
++		thread_wakeup(&g_ufs_ah8_evt);
++		return rc;
++	}
++	if ((rd32(g_hc + REG_HCS) & HCS_UCRDY) == 0u) {
++		__atomic_fetch_add(&g_ufs_ah8_fail_ucrdy, 1u, __ATOMIC_RELAXED);
++		__atomic_store_n(&g_ufs_ah8_prog, 0u, __ATOMIC_SEQ_CST);
++		thread_wakeup(&g_ufs_ah8_evt);
++		return -11;
++	}
++	wr32(g_hc + REG_AHIT, ahit);
++	dsb_sy();
++	/* After-write DBR should stay 0. If not, leave AHIT as written (do not
++	 * undo while a command may be in flight) and count after_warn. */
++	(void)ufs_ah8_wait_dbr(UFS_AH8_DBR_AFTER_US, 0);
++	__atomic_store_n(&g_ufs_ah8_prog, 0u, __ATOMIC_SEQ_CST);
++	thread_wakeup(&g_ufs_ah8_evt);
++	__atomic_fetch_add(&g_ufs_ah8_ok, 1u, __ATOMIC_RELAXED);
++	return 0;
++}
++
++static int
++ufs_ah8_apply_want(void)
++{
++	uint32_t ms, cap, hclk, ahit;
++
++	if (__atomic_load_n(&g_ufs_ah8_hold, __ATOMIC_SEQ_CST) != 0u) {
++		return ufs_ah8_program_raw(0u);
++	}
++	ms = __atomic_load_n(&g_ufs_ah8_want_ms, __ATOMIC_SEQ_CST);
++	if (ms == 0u) {
++		return ufs_ah8_program_raw(0u);
++	}
++	if (!g_hc) {
++		__atomic_fetch_add(&g_ufs_ah8_fail_bus, 1u, __ATOMIC_RELAXED);
++		return -19;
++	}
++	cap = rd32(g_hc + REG_CAP);
++	hclk = rd32(g_hc + REG_HCLKDIV);
++	if (cap == 0xffffffffu || hclk == 0xffffffffu) {
++		__atomic_fetch_add(&g_ufs_ah8_fail_bus, 1u, __ATOMIC_RELAXED);
++		return -5;
++	}
++	if ((cap & CAP_AUTOH8) == 0u) {
++		__atomic_fetch_add(&g_ufs_ah8_fail_cap, 1u, __ATOMIC_RELAXED);
++		return -45;
++	}
++	if ((hclk & 0xffffu) == 0u) {
++		__atomic_fetch_add(&g_ufs_ah8_fail_clk, 1u, __ATOMIC_RELAXED);
++		return -6;
++	}
++	ahit = (3u << 10) | (ms & UFS_AH8_TIMER_MASK);
++	return ufs_ah8_program_raw(ahit);
++}
++
++int
++sm8845_ufs_ah8_set_ms(uint32_t ms)
++{
++	if (ms > UFS_AH8_TIMER_MASK) {
++		__atomic_fetch_add(&g_ufs_ah8_fail_range, 1u, __ATOMIC_RELAXED);
++		return -22;
++	}
++	__atomic_store_n(&g_ufs_ah8_want_ms, ms, __ATOMIC_SEQ_CST);
++	return ufs_ah8_apply_want();
++}
++
++uint32_t
++sm8845_ufs_ah8_get_ms(void)
++{
++	return __atomic_load_n(&g_ufs_ah8_want_ms, __ATOMIC_SEQ_CST);
++}
++
++uint32_t
++sm8845_ufs_ah8_get_ahit(void)
++{
++	if (!g_hc) {
++		return 0u;
++	}
++	return rd32(g_hc + REG_AHIT);
++}
++
++int
++sm8845_ufs_ah8_s2idle_hold(int on)
++{
++	__atomic_store_n(&g_ufs_ah8_hold, on ? 1u : 0u, __ATOMIC_SEQ_CST);
++	return ufs_ah8_apply_want();
++}
++
+ void
+ sm8845_ufs_dump_diag(void)
+ {
+@@ -1603,6 +1779,22 @@ sm8845_ufs_dump_diag(void)
+ 	    g_esp_win_set ? 1 : 0, esp_rw ? 1 : 0, esp_rem,
+ 	    __atomic_load_n(&g_esp_write_ops, __ATOMIC_RELAXED), __atomic_load_n(&g_esp_write_blocks, __ATOMIC_RELAXED),
+ 	    __atomic_load_n(&g_esp_sync_ops, __ATOMIC_RELAXED));
++	sm8845_usbcon_printf(
++	    "[ufs] ah8: want_ms=%u hold=%u ahit=%#x prog=%u ok=%u dbr_fail=%u cap_fail=%u clk_fail=%u "
++	    "ucrdy_fail=%u bus_fail=%u range_fail=%u after_warn=%u prog_to=%u (default_off)\r\n",
++	    __atomic_load_n(&g_ufs_ah8_want_ms, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_hold, __ATOMIC_RELAXED),
++	    rd32(g_hc + REG_AHIT),
++	    __atomic_load_n(&g_ufs_ah8_prog, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_ok, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_fail_dbr, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_fail_cap, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_fail_clk, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_fail_ucrdy, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_fail_bus, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_fail_range, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_after_warn, __ATOMIC_RELAXED),
++	    __atomic_load_n(&g_ufs_ah8_prog_timeouts, __ATOMIC_RELAXED));
+ }
+ 
+ /* Read-only 8-thread concurrent 4K random IOPS + 32 MiB sequential read benchmark */

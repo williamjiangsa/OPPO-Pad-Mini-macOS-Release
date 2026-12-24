@@ -7,6 +7,68 @@
 
 ## [未发布] Unreleased
 
+### Phase 2 启动批（2026-12-24）
+
+> 以下主机级改动均标注 **「主机测试通过，待真机 E3」**（与 [FEATURE-GAP-MATRIX.md](docs/porting/FEATURE-GAP-MATRIX.md) 五档一致）；默认 **Hot-Toggle OFF** 项不得在无串口验稳前宣称续航/睡眠收益。
+
+- **开发环境与 pipe2（#100）**（**主机测试通过，待真机 E3**）：
+  - `tests/test_pipe2_abi.py` Fail-before-Fix 回归（`os.pipe()` / `subprocess` ABI）；
+  - `scripts/setup_build.sh` 将 **`UNIXNU_COMMIT` 提升至 `15ed6ae`**（UniXNU `pipe2` retval 修复）；
+  - 新增 **`pins/unixnu.lock.toml`** 与构建钉扎对照。
+- **功耗：UFS Auto-Hibern8（PWR-02 / #89 轨）**（**主机测试通过，待真机 E3**）：
+  - XNU **`0047-opd2515-ufs-auto-hibern8.patch`**，串口 **`ufs ah8`** 热开关，**默认 OFF**。
+- **功耗：平台睡眠 / s2idle 骨架（PWR-03）**（**主机测试通过，待真机 E3**）：
+  - XNU **`0048-opd2515-s2idle-core.patch`** + `Opd2515Suspend` / `opd-sleep-en` 接线，**`kern.opd2515.idle_sleep` 默认 0**。
+- **GPU：故障恢复骨架（GPU-06）**（**主机测试通过，待真机 E3**）：
+  - XNU **`0049-opd2515-gpu-hang-recovery.patch`** + 注入 sysctl（**默认 OFF**）；完整一加式恢复仍待后续迭代。
+- **音频：双 TFA9866 立体声槽位（#105）**（**主机测试通过，待真机 E3**）：
+  - Cherry-pick 上游 `240f12d` → 本地 **`97a7f7d`**：`Opd2515Tfa9866Proto.h`，**0x34→0x0210 / 0x35→0x0211**；**高音量破音** Issue 仍 open。
+- **OTA：IPSW Range 校验（#62）**（**主机测试通过，待真机 E3**）：
+  - 吸收社区修复：`scripts/ota_local_build.py` + `tests/test_ota_local_build.py`。
+- **GPU：退出回收接线（GPU-03）**（**主机测试通过，待真机 E3**）：
+  - `24e4da6`：客户端退出时归还 owned/imported wiring，**默认 ON**；保持 `AGXBoView` 双引用 + 延迟退休契约（`Opd2515AgxBoHold.h`），不释放在用资源；
+  - 主机用例 `agx_exit_reclaim_host_test`（default ON / defer vs leak / T7.1 归零 / GPU-06 no-in-use）。见 [GPU-03-REPORT.md](docs/porting/GPU-03-REPORT.md)。
+- **GPU：空闲老化与内存压力（GPU-04 / GPU-05）**（**仅静态分析，未落码**）：
+  - 一加 `0031-turnip-darwin-idle-trim-reclaim.patch` 的移植评估与差异清单；AdrenoMetal 侧只有 `tu_darwin_bo_cache_trim` 的 **dlsym 消费端**，补丁本体须落在 UniXNU/Mesa 构建；
+  - 见 [GPU-04-REPORT.md](docs/porting/GPU-04-REPORT.md)、[GPU-05-REPORT.md](docs/porting/GPU-05-REPORT.md)。
+- **GPU：BO 尺寸直方图遥测（V6 取证依赖）**（**主机测试通过，待真机 E3**）：
+  - `8e2ffa4`：`[agx]` 新增逐客户端尺寸直方图行，档位对齐 Turnip `darwin_size_class()` 在 1–2 MiB 区间的网格（1.00/1.25/**1.50**/1.75/2.00 MiB），用于区分 #85 的「集中在 1.5 MiB 档」与「1.0/2.0 双峰」——**均值 1.53–1.54 MiB/BO 无法区分二者**；
+  - 主机用例 `agx_bo_hist_host_test`（边界 + 四档互异 + H-A/H-B 判别）。见 [GPU-BO-HISTO-REPORT.md](docs/porting/GPU-BO-HISTO-REPORT.md)。
+- **GPU：#85 根因框架重判（GPU-01）**（**仅静态分析，F/E0，无 E2/E3**）：
+  - 逐项清点 Metal 初始化期分配后**排除了「eager 预分配」假说**（当前默认下 staging / `memory::stock()` / per-class reserve 三件已全部关闭，静态 eager 预算与 315–334 MiB 差两个数量级）；
+  - 形状排除：metal2vulkan 池块档位为 16/32/40/48/56/64 MiB，与 1.54 MiB/BO 不兼容 → 质量来源指向 **Turnip 自有 BO + 无字节/条目上限的 BO 缓存**；
+  - 定位 1.53–1.54 MiB 粒度来源为 Turnip `darwin_size_class()`（**不在内核、也不在 AdrenoMetal**）。见 [GPU-01-RCA.md](docs/porting/GPU-01-RCA.md)。
+- **Wi-Fi：漫游/选网移植（3B）**（**主机测试通过，待真机 E3**）：
+  - 一加 `8e42b0e6` 漫游评分移植：legacy 锁定 + rank 排序 + hold-gated 刷新；主机用例 `wifi_roam_host_test`。见 [WIFI-ROAM-REPORT.md](docs/porting/WIFI-ROAM-REPORT.md)。
+- **USB：数据角色自动恢复（3C）**（**主机测试通过，待真机 E3**）：
+  - `20e7471`，移植一加 `8e85e37b`：UFP→DFP→UFP 回归 + 失败栅栏 + `usbcon` 恢复门控；主机用例 `usb_role_host_test`。见 [USB-ROLE-REPORT.md](docs/porting/USB-ROLE-REPORT.md)。
+- **手写笔：落笔断续修复（3D / #99）**（**主机测试通过，待真机 E3**）：
+  - `995e195`：`inRange` 丢帧的抬笔判定由固定 3 帧改为可调（默认仍 3 帧），3×8333 µs = 25.0 ms 锁定窗口 + 40 ms 窗口 + 忽略无效帧；主机用例 `stylus_lift_host_test`。见 [STYLUS-FIX-REPORT.md](docs/porting/STYLUS-FIX-REPORT.md)。
+- **外设休眠与音频恢复（PWR-05 / #103）**（**主机测试通过，待真机 E3**）：
+  - s2idle 恢复计划与外设静默判定（Hot-Toggle、L-19）；TFA9866 恢复钩子为 `runTfaInit()` 后 unmute，音频 pump 只暂停不 `GRAPH_STOP`；主机用例并入 `tfa9866_host_test`。见 [PWR-05-REPORT.md](docs/porting/PWR-05-REPORT.md)。
+- **GPU 遥测静默失效修复（零静默纪律）**（**主机测试通过，待真机 E3**）：
+  - 定位并修复 AdrenoMetal 侧 **10 个 runtime-v1 导出无条件返回 `false`** 导致 `MEM`/`MK`/`MKb`/`MKc`/`ML` 五行遥测与 `logClientMemory` 的「块字节每翻一倍写一行」监控线**无声消失**（后者正是为捕获"启动数秒内被内核杀掉的进程"而写）；
+  - 修复落在 **AdrenoMetal fork 本地分支 `opd2515-telemetry-fix`（`88587d8`，未 push）**：源头按导出名去重点名 + 消费端显式说明缺席行 + 增长线改读 runtime-v2 快照 + 新增主机单测；
+  - ⚠️ **该分支需在有 Rust 工具链的构建机上编译通过后才可 push**（本机无 `rustc`，Rust 侧仅做评审与静态检查）。见 [TELEMETRY-FIX-REPORT.md](docs/porting/TELEMETRY-FIX-REPORT.md)。
+- **安全线：#97 根因与账户安全边界（SEC-03 / SEC-04）**（**仅静态分析，F/E0/E1，无 E2/E3**）：
+  - **#97** 定位到本地 pin 的 AKS dispatch **缺 `case 84`（`aks_fv_owners_exist`）** → 落 `default:` → 返回 `kAksUnsupported = 0xe00002c7`，与 issue 日志错误码逐位吻合；**#114** 定位到 `acm_fastsim=1` 让 ACM 上下文可创建、`opendirectoryd` 据此拒绝回退 ShadowHash（`5100`）；
+  - **已证伪**：`UniXNU #413/#428` 不存在（404，跨仓编号误记）、`KeyOperationsAvailable` 非误报载体、`AppleFDEKeyStore` 并未缺席（原厂 kext 已 prelink）；
+  - **P-256 / SEP 引用密钥定为永久不支持**（上游 selector 43 显式拒绝非对称 `kt != 0`），**红线：禁止用 `aks-refkey` 伪造修复**；
+  - 见 [SEC-03-PASSWD-RCA.md](docs/porting/SEC-03-PASSWD-RCA.md)、[SECURITY-BOUNDARY.md](docs/porting/SECURITY-BOUNDARY.md)。
+- **CI 固化（E 线）**（**主机测试通过**）：
+  - `31622a2` 把 pipe2 / UFS AH8 向量 / GPU 恢复等验收测试固化进 Gate C；终检合并后 Gate C 登记表共 **39 条、零重复**，`--no-cache` 全量实跑 **84 passed / 1 skipped**（跳过项为 `kbd_rime_host_test`，缺 librime，环境性）。见 [CI-REGISTRATION.md](docs/porting/CI-REGISTRATION.md)。
+- **遥测与功耗验收工具**（**主机测试通过，待真机 E3**）：
+  - `daily_workload.py` 解析 T7.2 **`refus`** 拒绝计数；
+  - 新增 **`scripts/pwr_ablation.py`** 与 [PWR-07-ABLATION.md](docs/porting/PWR-07-ABLATION.md)（L-19 门禁、单变量 A/B）。
+- **阶段 0–2 文档入库**（审计/方案，无真机门禁）：
+  - [PHASE2-PLAN.md](docs/porting/PHASE2-PLAN.md)、[FEATURE-GAP-MATRIX.md](docs/porting/FEATURE-GAP-MATRIX.md)、[COMMUNITY-INTEL.md](docs/porting/COMMUNITY-INTEL.md)、[COMMIT-AUDIT.md](docs/porting/COMMIT-AUDIT.md)、[PHASE0-GATE-REPORT.md](docs/porting/PHASE0-GATE-REPORT.md)、[S0-4-SENSITIVE-SCAN.md](docs/porting/S0-4-SENSITIVE-SCAN.md)、[S0-7-NOTES.md](docs/porting/S0-7-NOTES.md)；
+  - 开工前置：[GPU-PREP.md](docs/porting/GPU-PREP.md)、[HW-ISSUE-PREP.md](docs/porting/HW-ISSUE-PREP.md)、[HW-PR-AUDIT.md](docs/porting/HW-PR-AUDIT.md)、[ORIGIN-DIVERGENCE.md](docs/porting/ORIGIN-DIVERGENCE.md)、[W9-UPSTREAM-PROBE.md](docs/porting/W9-UPSTREAM-PROBE.md)、[ONEPLUS-PORT-CANDIDATES.md](docs/porting/ONEPLUS-PORT-CANDIDATES.md)、[ONEPLUS-REF-REPO.md](docs/porting/ONEPLUS-REF-REPO.md)、[DEV-06-VIRT-FEASIBILITY.md](docs/porting/DEV-06-VIRT-FEASIBILITY.md)；
+  - 专项审计：[PWR-01-PR-AUDIT.md](docs/porting/PWR-01-PR-AUDIT.md)、[PWR-07-ABLATION.md](docs/porting/PWR-07-ABLATION.md)、[PWR-02-REPORT.md](docs/porting/PWR-02-REPORT.md)、[PWR-03-REPORT.md](docs/porting/PWR-03-REPORT.md)、[PWR-05-REPORT.md](docs/porting/PWR-05-REPORT.md)、[GPU-06-REPORT.md](docs/porting/GPU-06-REPORT.md)、[SEC-SEP-ANALYSIS.md](docs/porting/SEC-SEP-ANALYSIS.md)、[SEC-01-ECOSYSTEM-MATRIX.md](docs/porting/SEC-01-ECOSYSTEM-MATRIX.md)；
+  - 本轮新增报告：[GPU-01-RCA.md](docs/porting/GPU-01-RCA.md)、[GPU-03-REPORT.md](docs/porting/GPU-03-REPORT.md)、[GPU-04-REPORT.md](docs/porting/GPU-04-REPORT.md)、[GPU-05-REPORT.md](docs/porting/GPU-05-REPORT.md)、[GPU-BO-HISTO-REPORT.md](docs/porting/GPU-BO-HISTO-REPORT.md)、[WIFI-ROAM-REPORT.md](docs/porting/WIFI-ROAM-REPORT.md)、[USB-ROLE-REPORT.md](docs/porting/USB-ROLE-REPORT.md)、[STYLUS-FIX-REPORT.md](docs/porting/STYLUS-FIX-REPORT.md)、[TELEMETRY-FIX-REPORT.md](docs/porting/TELEMETRY-FIX-REPORT.md)、[SEC-03-PASSWD-RCA.md](docs/porting/SEC-03-PASSWD-RCA.md)、[SECURITY-BOUNDARY.md](docs/porting/SECURITY-BOUNDARY.md)、[DEV-01-PIPE2.md](docs/porting/DEV-01-PIPE2.md)、[CI-REGISTRATION.md](docs/porting/CI-REGISTRATION.md)、[PHASE2-FINAL-CHECK.md](docs/porting/PHASE2-FINAL-CHECK.md)；
+  - 真机手册：[PHASE1-RUNBOOK.md](docs/porting/PHASE1-RUNBOOK.md)。
+
+### Phase 1 基线（已合入，真机项见上表 / Runbook）
+
 - **Wi-Fi 空闲退避与链路质量上报**：
   - **服务循环空闲退避**：在 `radio off` / STA `down` 时将原先约 8 ms 固定轮询改为 200–1000 ms 阶梯退避（消除约 125 次/秒恒定内核唤醒），扫描/连接/AWDL/重新开射频时零延迟打断；串口逃生开关 `s6 wifi pace on|off`；
   - **802.11 链路质量上报**：接入 `ifnet_set_link_quality`（修复 Link Quality 恒为 off 导致 apsd/iCloud 可能不连接的问题），关联期间每 5 秒刷新信标 RSSI。
@@ -21,7 +83,7 @@
   - **解禁 `cryptexd`**：内核内置 `deny-exec` 收窄为仅 `/usr/libexec/mobileactivationd`；新装用户在 data seed 自动写入 `launchd` `disabled.plist`，存量用户升级后可一次性执行 `tools/tablet/disable-mobileactivationd.sh`。
 - **构建与文档**：
   - **Apple 版本锁定**：新增 `pins/apple.lock.toml`，`build_shngroot` / `build-opd2515-drivers` 改走统一 loader 与 `--verify-pins` 自检；
-  - **文档与提交对齐**：`UNIXNU_COMMIT` 在 `setup_build.sh` 与构建文档中对齐 `3af1880`；`README` / `README_EN` 新增「系统服务支持状态」表；`UPGRADE_GUIDE` 补充升级后一次性操作说明。
+  - **文档与提交对齐**：`README` / `README_EN` 新增「系统服务支持状态」表；`UPGRADE_GUIDE` 补充升级后一次性操作说明。（**注意**：`UNIXNU_COMMIT` 已在 Phase 2 启动批提升至 **`15ed6ae`**，见上表。）
 
 ---
 

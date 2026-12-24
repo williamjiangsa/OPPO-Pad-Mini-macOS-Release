@@ -1,0 +1,4 @@
+克隆路径：/Users/mac/Project/onepluspad-2pro-macos（目录已存在且非空，本次跳过克隆）
+HEAD commit：f28ed30f854dd3304d0c65c71bffe3bf76ce8f70
+A830Recovery.h：/Users/mac/Project/onepluspad-2pro-macos/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.h
+含 0031 的补丁文件：/Users/mac/Project/onepluspad-2pro-macos/userland/turnip/patches/0031-turnip-darwin-idle-trim-reclaim.patch；/Users/mac/Project/onepluspad-2pro-macos/userland/turnip/patches/0031-turnip-darwin-idle-trim-reclaim.patch.license；/Users/mac/Project/onepluspad-2pro-macos/kernel/patches/xnu-12377.121.6/droidvm/0031-k27-TrustCacheInterface_t-gains-queryWithLength-macO.patch.license；/Users/mac/Project/onepluspad-2pro-macos/kernel/patches/xnu-12377.121.6/droidvm/0031-k27-TrustCacheInterface_t-gains-queryWithLength-macO.patch

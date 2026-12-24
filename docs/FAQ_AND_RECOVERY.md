@@ -67,6 +67,31 @@
   ```
   1 秒内即可恢复 macOS 原生 `authorizationdb`。
 
+### `passcode-reset=1` 恢复路径（软件 keybag）
+
+> 依据 [docs/porting/SECURITY-BOUNDARY.md](porting/SECURITY-BOUNDARY.md) §5.1-4、§七移交清单 #8 与 [SEC-03-PASSWD-RCA.md](porting/SEC-03-PASSWD-RCA.md) 风险 H。  
+> 🔴 **在维护者启用软件 keybag（AppleKeyStoreState 升 pin / R2）之前，业主或维护者必须在本机先完整走通并验证下列步骤一次**；未验证前不得依赖 keybag 改密等能力。
+
+### 何时需要
+
+- 未来若合入**软件 keybag**，上游对 keybag **双损坏**采用 **fail-closed**（可能返回 `AKS 0xe00002e2`），**存在被挡在登录界面外的风险**（见 SECURITY-BOUNDARY §5.1-4）。
+- boot-arg **`passcode-reset=1`** 是预留的**一次性恢复开关**，用于在串口可见的前提下重置 keybag/口令相关状态，重新进入桌面。
+
+### 业主可操作步骤（验证或紧急恢复）
+
+1. **准备**：USB-C 接好宿主机，可运行 `python3 scripts/usb_console.py` 观察串口；确认能进入 **GBL Fastboot**（关机 → 按住 **音量上** 再按电源 → `Enter Fastboot`）。
+2. **仅临时加参**：在本次启动的 `boot-args` 末尾追加 **`passcode-reset=1`**（遵守 **L-18**：内核 `boot-args` 总长**严禁 ≥ 1,023 B**，见 `docs/LESSONS_LEARNED.md:27`）。  
+   - 纯内存体验：在宿主机执行 `bash scripts/boot_macos.sh` 前，按 [BOOT_GUIDE.md](BOOT_GUIDE.md) / 当前 ESP **`active`** 槽说明写入临时 boot-args；  
+   - 双槽验证：优先在 OTA **`next` 槽**试跑，`stable` 槽保持无此参数。
+3. **启动一次**：`fastboot boot out/opd2515-stage6b.img`（或从 `next` 槽引导）。串口确认系统能完成引导并到达登录/桌面。
+4. **登录后立刻收尾**：从 boot-args **去掉** `passcode-reset=1`，正常重启；勿长期保留该参数。
+5. **仍无法登录时**：优先串口 `reboot gbl`；若有 `en1` / Wi-Fi SSH，可仍用 Q4 的 `restore_authdb.sh`；最后长按电源 **10 秒**强制重启。
+
+### 与 OPDUnlock / 改密的关系
+
+- 做 **V-A6**（`dscl` / `sysadminctl`）或任何会动登录密码的操作前，先备份 **OPDUnlock** 金库（`vault.json`）。
+- 本路径**不**等同于 FileVault/SEP 恢复；本设备 **无硬件 keybag**（SECURITY-BOUNDARY §一）。
+
 ### Q5：如何确认系统所有硬件均处于零错误健康态？
 - 通过 USB-C 串口运行 `sys snap`，检查末尾 **`smmu_err=0`**、`cb3_fsr=0x400`、`cb0_fsr=0x0` 即代表全系统 SMMU 与显示/存储/GPU 零异常运行。
 

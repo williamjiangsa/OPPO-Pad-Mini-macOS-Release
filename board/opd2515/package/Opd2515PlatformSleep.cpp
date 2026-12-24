@@ -3,23 +3,22 @@
 // sequencer's enterPlatformSleep() step.
 //
 // ===========================================================================
-// Event sequence (opd-sleep-en=1, drivers registered, config usable)
+// Event sequence (`s6 sleep on`, drivers registered, config usable)
 // ===========================================================================
-//   IOPM kIOMessageSystemWillSleep
+//   IOPM kIOMessageSystemWillSleep (only if opd-sleep-en=1, set by s6 sleep on)
 //     -> Opd2515Suspend.cpp seqRun(): Preparing, all prepare(), all off()
 //        (priority ASC: leaf -> display -> audio -> net -> UFS -> interconnect -> RPMh)
+//        UFS off is already AHIT=0 then UIC (PWR-02). usbcon / T1 / T6 stay on this
+//        sequencer; they are not replaced by #81 default-on Wi-Fi/RBM.
 //     -> state Suspended, enterPlatformSleep()  == opd2515_platform_sleep_enter():
 //          1. mark kStageSuspendEnter (0x60), snapshot PMK8550 hw RTC seconds
 //          2. opd2515_lpm_set_sleeping(1)  — every remaining periodic worker backs off
 //          3. tier 1 only: save PSCI idle mode, mark kStageSs3Enter (0x50),
 //             opd2515_psci_idle_set_mode(3)  — SS3 (0x0200b354) becomes eligible
-//          4. boot-CPU poll loop: IOSleep(100..200 ms) ; readLiveMask() ; pollStep()
-//             While this thread sleeps there is nothing runnable, so all 8 cores fall
-//             into cpu_idle() -> opd2515_psci_idle_wfi() and patch 0014's OSI last-man
-//             coordination requests CL5/SS3 on its own. The poll period IS the boot
-//             CPU's next_pop, which is why it must stay >= 100 ms (SS3 min-res 10150us).
-//             Forensics heartbeat mark every markEveryN polls.
-//          5. wake source (power key / lid) | cancel | deadman | SPMI read-fail
+//          4a. settle: IOSleep + SPMI poll until the power key has released
+//          4b. opd2515_s2idle_enter() (patch 0048): park 7 CPUs, freeze boot CPU,
+//              IAR1/EOIR1, calendar. ops->poll is pollStep (power / cancel / deadman).
+//          5. wake source (power key / lid) | cancel | deadman | SPMI read-fail | SPI
 //          6. restore PSCI idle mode, opd2515_lpm_set_sleeping(0)
 //          7. forensics wake(reason) + poll count, mark kStageSuspendExit (0x61),
 //             re-read hw RTC -> real slept seconds
@@ -79,6 +78,8 @@
 // PM8550-GPIO route, which would make it observer-readable like Vol-Down already is).
 #include "Opd2515PlatformSleep.h"
 #include "Opd2515PlatformSleepProto.h"
+#include "Opd2515S2idle.h"
+#include "Opd2515S2idleProto.h"
 #include "Opd2515SleepForensicsProto.h"
 
 #include <IOKit/IOLib.h>
@@ -90,6 +91,7 @@
 extern "C" {
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
+void opd2515_periph_sleep_resume_hooks(void);
 
 // Opd2515Buttons.cpp — read-only SPMI v8 Observer wake-source sample.
 int opd2515_buttons_read_live_mask(uint32_t *outMask);
@@ -107,9 +109,10 @@ void     opd2515_psci_idle_get_cl5_obs(uint64_t *enter, uint64_t *try_cnt, uint6
 // Opd2515Lpm.h — global sleep hint; makes the remaining periodic workers back off.
 void opd2515_lpm_set_sleeping(int sleeping);
 
-// Opd2515Suspend.h (worker D) — flips the sequencer out of fake-sleep.
+// Opd2515Suspend.h — live is flipped only by `s6 sleep on`, not by init().
 void opd2515_suspend_set_platform_live(uint32_t live);
 void opd2515_suspend_request_cancel(void);
+uint32_t opd2515_suspend_cancel_latched(void);
 
 // Opd2515SleepForensics.cpp — SDAM cross-reset milestones.
 void opd2515_forensics_mark(uint32_t stage_code);
@@ -119,6 +122,7 @@ int  opd2515_forensics_is_armed(void);
 }
 
 using namespace opd2515_psleep;
+using namespace opd2515_s2i;
 namespace fx = opd2515_forensics;
 
 namespace {
@@ -126,9 +130,14 @@ namespace {
 struct PlatState {
     volatile uint32_t lock;
     bool      inited;
-    bool      armed;        // config usable -> sequencer told platform_live=1
-    bool      inSleep;      // currently inside the poll loop
+    bool      armed;        // s6 sleep on AND config usable
+    bool      coreOn;       // Hot-Toggle; default 0
+    bool      inSleep;      // currently inside settle or freeze
     PollConfig cfg;
+    PollState freezeSt;     // sampled by s2iPoll with IRQs masked
+    uint64_t  lastS2iOut[6];
+    int       lastS2iRc;
+    uint8_t   didFreeze;    // 1 after 0048 s2idle_enter() in this cycle
 
     // Last completed platform sleep.
     uint32_t  lastWake;
@@ -168,21 +177,45 @@ void markStage(uint32_t stage) {
     }
 }
 
+// 0048 callbacks: IRQs masked, no locks / alloc / blocking. discoverButtons
+// already ran in the settle loop (IRQs on). irq() is NULL — unknown SPI wakes.
+extern "C" void s2iQuiesce(void) {}
+extern "C" void s2iActive(void) {}
+
+extern "C" int s2iPoll(void) {
+    uint32_t mask = 0u;
+    const int rc = opd2515_buttons_read_live_mask(&mask);
+    PollInput in;
+    in.btnMask   = mask;
+    in.sliceMs   = gPs.cfg.pollMs;
+    in.lidClosed = 1u;
+    in.cancelReq = static_cast<uint8_t>(opd2515_suspend_cancel_latched() ? 1u : 0u);
+    in.readOk    = (rc == 0) ? 1u : 0u;
+    (void)pollStep(gPs.cfg, gPs.freezeSt, in);
+    if (gPs.freezeSt.phase == kPhaseDone) {
+        return static_cast<int>(gPs.freezeSt.wake);
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // The platform sleep itself.
 // ---------------------------------------------------------------------------
 int enterPlatformSleepLocked() {
-    if (!gPs.armed || !psleepConfigUsable(gPs.cfg)) {
+    if (!gPs.coreOn || !gPs.armed || !psleepConfigUsable(gPs.cfg)) {
         gPs.aborts++;
         gPs.lastWake = kWakeAbort;
-        sm8845_usbcon_printf("[pm] platformsleep REFUSED: armed=%u poll=%ums max=%us tier=%s\r\n",
-                             gPs.armed ? 1u : 0u, gPs.cfg.pollMs, gPs.cfg.maxSleepSec,
+        sm8845_usbcon_printf("[pm] platformsleep REFUSED: core=%u armed=%u poll=%ums max=%us tier=%s "
+                             "(need `s6 sleep on`)\r\n",
+                             gPs.coreOn ? 1u : 0u, gPs.armed ? 1u : 0u,
+                             gPs.cfg.pollMs, gPs.cfg.maxSleepSec,
                              psleepTierName(gPs.cfg.tier));
         return -1;
     }
 
     const PollConfig cfg = gPs.cfg;
     gPs.inSleep = true;
+    gPs.didFreeze = 0u;
 
     // 1. Entry milestone + CPU-independent time reference.
     markStage(fx::kStageSuspendEnter);
@@ -200,7 +233,7 @@ int enterPlatformSleepLocked() {
 
     // 3. Tier 1 only: raise the PSCI idle mode so the OSI last-man can request SS3.
     //    Tier 0 leaves the idle mode completely untouched — that is the whole point of
-    //    the default: the only new behaviour is a thread that sleeps in 150 ms slices.
+    //    the default: settle then 0048 freeze at the existing idle mode (no SS3 raise).
     gPs.savedPsciMode = opd2515_psci_idle_get_mode();
     gPs.psciModeRc = 0u;
     if (psleepShouldRaisePsci(cfg)) {
@@ -213,7 +246,8 @@ int enterPlatformSleepLocked() {
         }
     }
 
-    // 4. Boot-CPU wake-source poll loop.
+    // 4a. Settle with IRQs on (IOSleep): power key that entered sleep must release,
+    //     and discoverButtonsReadOnly() must finish before the freeze poll.
     PollState st;
     st.init();
     uint32_t slice = 0u;
@@ -225,18 +259,43 @@ int enterPlatformSleepLocked() {
         in.btnMask   = mask;
         in.sliceMs   = slice;
         in.lidClosed = 1u;                    // no pollable lid source — see the header note
-        in.cancelReq = 0u;                    // D's cancel arrives as a wake source below
+        in.cancelReq = static_cast<uint8_t>(opd2515_suspend_cancel_latched() ? 1u : 0u);
         in.readOk    = (rc == 0) ? 1u : 0u;
 
         const uint32_t next = pollStep(cfg, st, in);
         if (st.markNow) {
-            // Heartbeat: a hang inside the loop still leaves a trail in SDAM. Each one is
-            // a single SPMI write and only every markEveryN polls (~9.6 s by default).
             markStage(fx::kStageSuspendEnter);
         }
         if (st.phase == kPhaseDone) break;
+        if (st.phase == kPhaseArmed) break; // key released; freeze from here
         slice = next;
         IOSleep(slice);
+    }
+
+    // 4b. Park 7 CPUs + boot-CPU freeze (patch 0048). IAR1/EOIR1 live in the core.
+    gPs.didFreeze = 0u;
+    if (st.phase != kPhaseDone) {
+        gPs.freezeSt = st;
+        gPs.didFreeze = 1u;
+        struct opd2515_s2idle_ops ops = {};
+        ops.quiesce = s2iQuiesce;
+        ops.poll    = s2iPoll;
+        ops.active  = s2iActive;
+        ops.arm     = nullptr;
+        ops.irq     = nullptr;
+        uint64_t out[6] = {};
+        const uint32_t maxMs = s2iRemainingMaxMs(cfg.maxSleepSec, st.elapsedMs, cfg.pollMs);
+        const int s2iRc = opd2515_s2idle_enter(maxMs, cfg.pollMs, &ops, out);
+        gPs.lastS2iRc = s2iRc;
+        for (uint32_t i = 0u; i < 6u; ++i) gPs.lastS2iOut[i] = out[i];
+        st = gPs.freezeSt;
+        if (st.phase != kPhaseDone) {
+            st.phase = kPhaseDone;
+            st.wake = mapS2idleRcToWake(s2iRc);
+        }
+    } else {
+        gPs.lastS2iRc = 0;
+        for (uint32_t i = 0u; i < 6u; ++i) gPs.lastS2iOut[i] = 0;
     }
 
     // 5/6. Restore the idle mode and the sleep hint before anything else can run.
@@ -283,27 +342,31 @@ int enterPlatformSleepLocked() {
 
     // A bail-out still resumes, but the sequencer should record it as a platform fail so
     // `pm sleep status` and the SDAM record agree that this was not a clean sleep.
-    return psleepWakeIsUserSource(st.wake) || st.wake == kWakeDeadman ? 0 : -1;
+    return s2iSequencerRcFromWake(st.wake);
 }
 
 void dumpStatus() {
     uint64_t cl5Enter = 0ULL, cl5Try = 0ULL, cl5Den = 0ULL, c4fb = 0ULL, res = 0ULL, down = 0ULL;
     opd2515_psci_idle_get_cl5_obs(&cl5Enter, &cl5Try, &cl5Den, &c4fb, &res, &down);
     sm8845_usbcon_printf(
-        "\r\n[pm] platformsleep status: armed=%u tier=%s ss3_en=%u ss3_param=0x%08x "
+        "\r\n[pm] platformsleep status: core=%u armed=%u tier=%s ss3_en=%u ss3_param=0x%08x "
         "poll=%ums settle=%ums max=%us markN=%u hall=%u in_sleep=%u\r\n"
         "[pm] platformsleep last: wake=%s phase=%s polls=%u heartbeats=%u elapsed=%ums "
-        "rtc_delta=%us(rc=%d) read_fails=%u sleeps=%u aborts=%u psci_rc=%u\r\n"
+        "rtc_delta=%us(rc=%d) read_fails=%u sleeps=%u aborts=%u psci_rc=%u s2i_rc=%d\r\n"
+        "[pm] platformsleep s2i: slept_ns=%llu polls=%llu ipi=%llu other=%llu last_intid=%llu missed=%#llx\r\n"
         "[pm] platformsleep psci: mode=%u cl5_enter=%llu try=%llu denied=%llu c4_fb=%llu "
         "res=%llums downgrades=%llu fx_armed=%u\r\n",
-        gPs.armed ? 1u : 0u, psleepTierName(gPs.cfg.tier),
+        gPs.coreOn ? 1u : 0u, gPs.armed ? 1u : 0u, psleepTierName(gPs.cfg.tier),
         opd2515_platform_sleep_ss3_enabled(), kPsciStateSs3,
         gPs.cfg.pollMs, gPs.cfg.settleMs, gPs.cfg.maxSleepSec, gPs.cfg.markEveryN,
         gPs.cfg.hallAvailable, gPs.inSleep ? 1u : 0u,
         psleepWakeName(static_cast<uint8_t>(gPs.lastWake)),
         psleepPhaseName(static_cast<uint8_t>(gPs.lastPhase)),
         gPs.lastPolls, gPs.lastHeartbeats, gPs.lastElapsedMs, gPs.lastRtcSec, gPs.lastRtcRc,
-        gPs.lastReadFails, gPs.sleeps, gPs.aborts, gPs.psciModeRc,
+        gPs.lastReadFails, gPs.sleeps, gPs.aborts, gPs.psciModeRc, gPs.lastS2iRc,
+        (unsigned long long)gPs.lastS2iOut[0], (unsigned long long)gPs.lastS2iOut[1],
+        (unsigned long long)gPs.lastS2iOut[2], (unsigned long long)gPs.lastS2iOut[3],
+        (unsigned long long)gPs.lastS2iOut[4], (unsigned long long)gPs.lastS2iOut[5],
         opd2515_psci_idle_get_mode(),
         (unsigned long long)cl5Enter, (unsigned long long)cl5Try, (unsigned long long)cl5Den,
         (unsigned long long)c4fb, (unsigned long long)(res / 1000000ULL),
@@ -340,12 +403,13 @@ int cmdPlatformSleep(const char *line) {
     }
     if (strcmp(sub, "help") == 0) {
         sm8845_usbcon_printf(
-            "\r\n[pm] platformsleep (phase C s2idle):\r\n"
-            "  pm platformsleep           - ss3-en / last duration / wake reason / poll count\r\n"
+            "\r\n[pm] platformsleep (PWR-03 s2idle core, default OFF):\r\n"
+            "  s6 sleep on|off|status     - Hot-Toggle the 0048 freeze path (required)\r\n"
+            "  pm platformsleep           - core / ss3-en / last duration / wake / s2i out\r\n"
             "  pm platformsleep ss3 <0|1> - gate SS3 delivery at runtime (boot-arg opd-ss3-en)\r\n"
             "  pm platformsleep poll <ms> - wake-source poll period (%u..%u ms)\r\n"
             "  pm platformsleep max <s>   - deadman window (1..%u s, 0 refused)\r\n"
-            "  tier0 = park + poll at the existing idle mode; tier1 = raise PSCI to SS3 0x%08x\r\n",
+            "  tier0 = 0048 park at the existing idle mode; tier1 = raise PSCI to SS3 0x%08x\r\n",
             kPollMsMin, kPollMsMax, kMaxSleepSecCap, kPsciStateSs3);
         return 1;
     }
@@ -400,8 +464,9 @@ extern "C" void opd2515_platform_sleep_init(void) {
     gPs.cfg.maxSleepSec = psleepClampMaxSleepSec(maxS ? maxS : PollConfig{}.maxSleepSec);
     gPs.cfg.hallAvailable = 0u; // no pollable lid source on this platform — see header
 
-    gPs.armed = psleepConfigUsable(gPs.cfg);
-    const bool armed = gPs.armed;
+    gPs.coreOn = false;
+    gPs.armed = false; // Hot-Toggle: `s6 sleep on` only
+    gPs.lastS2iRc = 0;
     const PollConfig cfg = gPs.cfg;
     psUnlock();
 
@@ -410,14 +475,10 @@ extern "C" void opd2515_platform_sleep_init(void) {
     // only — never from the idle path.
     opd2515_psci_register_forensics_hook(opd2515_forensics_mark);
 
-    if (armed) {
-        // This is what flips D's sequencer out of fake-sleep.
-        opd2515_suspend_set_platform_live(1u);
-    }
     sm8845_usbcon_printf(
-        "[pm] platformsleep init: armed=%u tier=%s poll=%ums settle=%ums deadman=%us "
-        "ss3_param=0x%08x (opd-ss3-en=%u)\r\n",
-        armed ? 1u : 0u, psleepTierName(cfg.tier), cfg.pollMs, cfg.settleMs,
+        "[pm] platformsleep init: core=0 armed=0 tier=%s poll=%ums settle=%ums deadman=%us "
+        "ss3_param=0x%08x (opd-ss3-en=%u; use `s6 sleep on`)\r\n",
+        psleepTierName(cfg.tier), cfg.pollMs, cfg.settleMs,
         cfg.maxSleepSec, kPsciStateSs3, ss3);
 }
 
@@ -433,6 +494,15 @@ extern "C" int opd2515_platform_sleep_enter(void) {
 // one-line hook in Opd2515Suspend.cpp). Safe to call unconditionally.
 extern "C" void opd2515_platform_sleep_resume_done(void) {
     markStage(fx::kStageResumeDone);
+    const uint8_t froze = gPs.didFreeze;
+    gPs.didFreeze = 0u;
+    if (froze) {
+        opd2515_periph_sleep_resume_hooks();
+    }
+}
+
+extern "C" uint32_t opd2515_platform_sleep_did_freeze(void) {
+    return gPs.didFreeze ? 1u : 0u;
 }
 
 extern "C" uint32_t opd2515_platform_sleep_ss3_enabled(void) {
@@ -441,4 +511,20 @@ extern "C" uint32_t opd2515_platform_sleep_ss3_enabled(void) {
 
 extern "C" uint32_t opd2515_platform_sleep_armed(void) {
     return gPs.armed ? 1u : 0u;
+}
+
+extern "C" uint32_t opd2515_platform_sleep_core_on(void) {
+    return gPs.coreOn ? 1u : 0u;
+}
+
+extern "C" void opd2515_platform_sleep_set_core(uint32_t on) {
+    if (!gPs.inited) opd2515_platform_sleep_init();
+    psLock();
+    gPs.coreOn = (on != 0u);
+    gPs.armed = gPs.coreOn && psleepConfigUsable(gPs.cfg);
+    const uint32_t core = gPs.coreOn ? 1u : 0u;
+    const uint32_t armed = gPs.armed ? 1u : 0u;
+    psUnlock();
+    sm8845_usbcon_printf("[pm] platformsleep core=%u armed=%u (Hot-Toggle, default 0)\r\n",
+                         core, armed);
 }
