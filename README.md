@@ -192,7 +192,7 @@
 | 文件共享（SMB/NFS） | 🟡 | 待实机验证，预期可用 |
 | 企业 Wi-Fi（802.1X） | ❌ | 未实现，AKM 1/5 当前降级为 PSK |
 | 蓝牙 HID 键鼠 | 🟡 | 仅声明 A2DP/HFP，HID 未验证 |
-| iOS 模拟器（Xcode） | ❌ | cryptexd 当前被 deny-exec 禁用 |
+| iOS 模拟器（Xcode） | 🟡 | cryptexd 已解禁，待实机验证；union 磁盘布局下可能仍受阻（见 FEATURE-GAP-MATRIX T3/T8） |
 | 深度睡眠 | ❌ | 无 suspend 路径，息屏仍 1.3-1.6 W |
 
 ---
