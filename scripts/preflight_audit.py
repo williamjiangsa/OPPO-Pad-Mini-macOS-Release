@@ -645,12 +645,13 @@ def gate_c_host_unit_test(
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
+        # Phase 2 registrations. GPU line (GPU-01/03/06) first, then the hardware-experience batch.
         ("agx_recovery_host_test", AGX_RECOVERY_HOST_TEST_CPP),
         ("agx_exit_reclaim_host_test", AGX_EXIT_RECLAIM_HOST_TEST_CPP),
+        ("agx_bo_hist_host_test", AGX_BO_HIST_HOST_TEST_CPP),
         ("wifi_roam_host_test", WIFI_ROAM_HOST_TEST_CPP),
         ("usb_role_host_test", USB_ROLE_HOST_TEST_CPP),
         ("stylus_lift_host_test", STYLUS_LIFT_HOST_TEST_CPP),
-        ("agx_bo_hist_host_test", AGX_BO_HIST_HOST_TEST_CPP),
     ]
 
     # Each task returns (label, status, line_or_err, cached)

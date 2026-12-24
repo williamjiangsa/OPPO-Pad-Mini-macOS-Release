@@ -79,7 +79,7 @@
 ### 业主可操作步骤（验证或紧急恢复）
 
 1. **准备**：USB-C 接好宿主机，可运行 `python3 scripts/usb_console.py` 观察串口；确认能进入 **GBL Fastboot**（关机 → 按住 **音量上** 再按电源 → `Enter Fastboot`）。
-2. **仅临时加参**：在本次启动的 `boot-args` 末尾追加 **`passcode-reset=1`**（遵守 **L-18**：内核 `boot-args` 总长 **< 1,020 B**）。  
+2. **仅临时加参**：在本次启动的 `boot-args` 末尾追加 **`passcode-reset=1`**（遵守 **L-18**：内核 `boot-args` 总长**严禁 ≥ 1,023 B**，见 `docs/LESSONS_LEARNED.md:27`）。  
    - 纯内存体验：在宿主机执行 `bash scripts/boot_macos.sh` 前，按 [BOOT_GUIDE.md](BOOT_GUIDE.md) / 当前 ESP **`active`** 槽说明写入临时 boot-args；  
    - 双槽验证：优先在 OTA **`next` 槽**试跑，`stable` 槽保持无此参数。
 3. **启动一次**：`fastboot boot out/opd2515-stage6b.img`（或从 `next` 槽引导）。串口确认系统能完成引导并到达登录/桌面。
