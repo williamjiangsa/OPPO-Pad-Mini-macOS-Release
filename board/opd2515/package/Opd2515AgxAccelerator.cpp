@@ -781,6 +781,29 @@ agx_impinval(void)
 	return v != 0;
 }
 
+/*
+ * T7.2 (the quota stopgap), boot arg agx_own_cap_mb=<MB>, default 0: UNLIMITED, i.e. the behaviour of every boot until now
+ * (Hot-Toggle First, AGENTS.md rule 3). No default on purpose: the field measured WindowServer holding 1.2 GiB of owned
+ * buffers legitimately, so any finite default would be a regression waiting to happen; the operator sets it only to hold a
+ * runaway client (a leak suspect) in check while RCA proceeds. Non-zero: a connection's OWNED buffer wiring (its mBoAllocs,
+ * own_bytes_) plus the request must stay within the cap or mBoAlloc answers kIOReturnNoMemory before touching the VM.
+ * A connection's IMPORTS (mBoImport: pages the client already owns, mapped for the GPU) are accounted apart (imp_bytes_)
+ * and never cost it quota. Every refusal counts (own_refused_, the refus= column of the [agx] dump row, summed into
+ * agx_own_refus_total for the END row and the boot): nothing fails silently; the connection's first refusal also names
+ * itself once in the log.
+ */
+static uint64_t
+agx_own_cap_bytes(void)
+{
+	uint32_t mb = 0;
+
+	(void)PE_parse_boot_argn("agx_own_cap_mb", &mb, sizeof(mb));
+	return (uint64_t)mb << 20;
+}
+
+/* T7.2: refusals of the owned cap this boot, all connections (the END row's refus_total=; the log names the first) */
+static volatile uint64_t agx_own_refus_total = 0;
+
 /* KINV: one listed import (a slot of the connection's table and the handle it held when listed) */
 struct AGXInv {
 	uint32_t slot;
@@ -1359,6 +1382,14 @@ class AGXDeviceUserClient : public IOUserClient
 	bool live_, closed_, stopped_;
 	AGXBo * bos_;
 	uint32_t cap_, count_;          /* slots, live objects; a CPU-map token is a slot's index + 1 */
+	/*
+	 * T7.2: the connection's live wiring, bytes, kept in step with every slot count_ moves (alloc, import, free, the
+	 * tlbkeep frees, shut; a hung leak keeps its bytes counted — still charged). own: its mBoAllocs, charged to the
+	 * agx_own_cap_mb cap (own_cap_, 0: no cap); imp: its mBoImports, the client's own pages, never charged. Heap, zero
+	 * at birth like every other counter here. own_refused_: mBoAllocs the cap refused (the refus= of the [agx] row).
+	 */
+	uint64_t own_bytes_, imp_bytes_, own_cap_;
+	uint32_t own_refused_;
 	uint64_t next_;                 /* the next handle */
 	uint32_t last_;                 /* this connection's last fence */
 	uint32_t made_, imports_, submits_;     /* buffers made (of them imported), submissions: the line at its end */
@@ -1416,6 +1447,7 @@ class AGXDeviceUserClient : public IOUserClient
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
 	void unmapAll(bool wait);
+	void ownRefused(uint64_t bytes);         /* T7.2: one mBoAlloc the owned cap refused (counts, names the first) */
 	bool shut(void);
 	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc = false);
 	void dropViews(IOMemoryDescriptor * memory);
@@ -1490,6 +1522,10 @@ AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 t
 	impinval_ = agx_impinval();
 	if (!impinval_) {
 		IOLog("agx: %s: iceagx_impinval=0: writable imports are not invalidated after the GPU's completion\n", name_);
+	}
+	own_cap_ = agx_own_cap_bytes();       /* T7.2: 0 (the default) leaves this connection exactly as before */
+	if (own_cap_ != 0) {
+		IOLog("agx: %s: agx_own_cap_mb: this connection's owned buffers capped at %llu MB\n", name_, own_cap_ >> 20);
 	}
 	if (agx_nolock()) {
 		/*
@@ -1737,9 +1773,10 @@ AGXDeviceUserClient::usbconDump(void)
 		bhRearm = agx_retire_q.rearmed;
 		IOSimpleLockUnlock(agx_retire_lock);
 	}
-	sm8845_usbcon_printf("\r\n[agx] nolock=%u impclean=%u impinval=%u rtnc=%u boHold=sync:%llu,def:%llu,ret:%llu,pend:%llu,rearm:%llu,fail:%llu\r\n",
+	sm8845_usbcon_printf("\r\n[agx] nolock=%u impclean=%u impinval=%u rtnc=%u owncap=%lluMB boHold=sync:%llu,def:%llu,ret:%llu,pend:%llu,rearm:%llu,fail:%llu\r\n",
 	    agx_nolock() ? 1u : 0u, agx_impclean() ? 1u : 0u, agx_impinval() ? 1u : 0u,
 	    __atomic_load_n(&gAgxRtNc, __ATOMIC_ACQUIRE),
+	    (unsigned long long)(agx_own_cap_bytes() >> 20),   /* T7.2: 0 = the cap is off (the default) */
 	    (unsigned long long)bhSync, (unsigned long long)bhDef, (unsigned long long)bhRet,
 	    (unsigned long long)bhPend, (unsigned long long)bhRearm, (unsigned long long)bhFail);
 	IOLockLock(agx_clients_lock);
@@ -1788,12 +1825,13 @@ AGXDeviceUserClient::usbconDump(void)
 				big = b->bytes;
 			}
 		}
+		const uint32_t refus = (uint32_t)__atomic_load_n(&c->own_refused_, __ATOMIC_RELAXED);   /* T7.2: cap refusals */
 		IOLockUnlock(c->lock_);
 		ownAll += own;
 		impAll += imp;
 		/* (name_ and pid_ are set once at birth; the connection stays linked while agx_clients_lock is held) */
 		sm8845_usbcon_printf(
-		    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu) bos=%u/%u own=%lluMB imp=%lluMB views=%u largest=%lluKB\r\n",
+		    "[agx] %s(%d): wc=%u kfp=%u subs=%u walk=%lluus(max=%llu) clean=%u(%lluus/max=%llu) inv=%u wait=%u(%lluus,>=9ms=%u) man=%u(skip=%u,kb=%llu) bos=%u/%u own=%lluMB imp=%lluMB views=%u largest=%lluKB refus=%u\r\n",
 		    c->name_, c->pid_, wc, kfp, subs,
 		    (unsigned long long)(subs ? (lookNs / 1000ull) / subs : 0ull),
 		    (unsigned long long)(lookMaxNs / 1000ull),
@@ -1804,15 +1842,16 @@ AGXDeviceUserClient::usbconDump(void)
 		    (unsigned long long)(waits ? (waitNs / 1000ull) / waits : 0ull),
 		    longw, msubs, mskips, (unsigned long long)mckb,
 		    bos, cap, (unsigned long long)(own >> 20), (unsigned long long)(imp >> 20), views,
-		    (unsigned long long)(big >> 10));
+		    (unsigned long long)(big >> 10), refus);
 	}
 	IOLockUnlock(agx_clients_lock);
 	const uint64_t leakB = __atomic_load_n(&agx_leak_bytes, __ATOMIC_RELAXED);
 	const uint32_t leakN = (uint32_t)__atomic_load_n(&agx_leak_bos, __ATOMIC_RELAXED);
+	const uint64_t refusAll = __atomic_load_n(&agx_own_refus_total, __ATOMIC_RELAXED);   /* T7.2: since boot, all clients */
 	sm8845_usbcon_printf(
-	    "[agx] END clients=%u busy=%u own_total=%lluMB imp_total=%lluMB leak=%lluMB/%u\r\n", total, busy,
+	    "[agx] END clients=%u busy=%u own_total=%lluMB imp_total=%lluMB leak=%lluMB/%u refus_total=%llu\r\n", total, busy,
 	    (unsigned long long)(ownAll >> 20), (unsigned long long)(impAll >> 20),
-	    (unsigned long long)(leakB >> 20), leakN);
+	    (unsigned long long)(leakB >> 20), leakN, (unsigned long long)refusAll);
 }
 
 extern "C" void opd2515_agx_usbcon_dump(void);
@@ -1882,6 +1921,23 @@ AGXDeviceUserClient::mount(void)
 	}
 	IOLockUnlock(agx_clients_lock);
 	return r;
+}
+
+/*
+ * T7.2: one mBoAlloc the owned cap refused (called at either check, before lock_ and at the authoritative one under it — so
+ * the count is an atomic, the read of own_bytes_ here approximate on purpose). The boot's sum is the END row's refus_total=;
+ * the connection's first refusal names itself once, so a refusal is never silent and never a spam.
+ */
+void
+AGXDeviceUserClient::ownRefused(uint64_t bytes)
+{
+	const uint32_t n = (uint32_t)__atomic_add_fetch(&own_refused_, 1u, __ATOMIC_RELAXED);
+
+	(void)OSAddAtomic64(1, (volatile SInt64 *)&agx_own_refus_total);
+	if (n == 1) {
+		IOLog("agx: %s: mBoAlloc(%llu) refused: owned wiring %llu MB + request would pass the cap of %llu MB "
+		    "(agx_own_cap_mb); counted as refus= in the [agx] rows\n", name_, bytes, own_bytes_ >> 20, own_cap_ >> 20);
+	}
 }
 
 uint64_t
@@ -2185,6 +2241,8 @@ AGXDeviceUserClient::unmapAll(bool wait)
 		}
 		__atomic_fetch_add(&agx_leak_bytes, kept, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&agx_leak_bos, keptBos, __ATOMIC_RELAXED);
+		/* T7.2: deliberately no own_bytes_/imp_bytes_ change here: the hang's bytes stay charged (still wired, still this
+		 * connection's until it is gone); stopped_ means it can never allocate again, so the cap costs it nothing */
 		count_ = 0;
 	}
 	stopped_ = true;
@@ -2220,6 +2278,11 @@ AGXDeviceUserClient::shut(void)
 		gone = cap != 0 ? IONewZero(AGXBo, cap) : NULL;
 		for (uint32_t i = 0; i < cap_; i++) {
 			if (bos_[i].handle != 0 && bos_[i].memory != NULL && gone != NULL) {
+				if (bos_[i].imported) {     /* T7.2: wiring leaves the tally as the slot moves out to be released */
+					imp_bytes_ -= bos_[i].bytes;
+				} else {
+					own_bytes_ -= bos_[i].bytes;
+				}
 				gone[n++] = bos_[i];
 			}
 			if (gone != NULL) {
@@ -2502,6 +2565,12 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		if (a->contiguous) {
 			return kIOReturnUnsupported;    /* (one physical span: not offered; Turnip asks contiguous 0, kmd patch :1093) */
 		}
+		/* T7.2: the cap, checked before any VM is touched (refusals count: ownRefused). The authoritative re-check is under
+		 * lock_ below, at the insertion — agx_nolock lets one client's threads overlap here, and own_bytes_ moves under it */
+		if (own_cap_ != 0 && own_bytes_ + a->bytes > own_cap_) {
+			ownRefused(a->bytes);
+			return kIOReturnNoMemory;
+		}
 		/* made before the lock (Adreno740 NativeAdrenoPublish.cpp:840-842): wired kernel memory, default-cacheable, below the
 		 * SMMU's 36-bit output, zeroed, its lines cleaned and invalidated, then write-combined before anything else maps it
 		 * (c0e3199 NativeAdrenoMemory.cpp:127-152, :228-237; the attribute: above AGXBo) */
@@ -2577,18 +2646,28 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		}
 		IOLockLock(lock_);
 		bo = closed_ || stopped_ ? NULL : slot();
+		bool refused = false;
+		if (bo != NULL && own_cap_ != 0 && own_bytes_ + a->bytes > own_cap_) {
+			bo = NULL;                      /* T7.2: the pre-check raced; refused here, after the VM work, still counted */
+			refused = true;
+		}
 		if (bo != NULL) {
 			bo->handle = next_++;
 			bo->bytes = a->bytes;
 			bo->memory = md;
 			bo->cc = cc && agx_wc_explicit();
 			count_++;
+			own_bytes_ += a->bytes;         /* T7.2: subtracted where count_ drops (mBoFree x2) and at the shut move-out */
 			made_++;
 			((AGXAbiHandle *)out)->handle = bo->handle;
 		}
 		IOLockUnlock(lock_);
 		if (bo == NULL) {
 			(void)releaseBo(md, NULL, NULL, a->bytes, true, cc && agx_wc_explicit());
+			if (refused) {
+				ownRefused(a->bytes);
+				return kIOReturnNoMemory;
+			}
 			return closed_ || stopped_ ? kIOReturnNotReady : kIOReturnNoMemory;
 		}
 		return kIOReturnSuccess;
@@ -2626,6 +2705,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			bo->imported = true;
 			bo->read_only = read_only;
 			count_++;
+			imp_bytes_ += i->bytes;         /* T7.2: the client's own pages: wired, counted, never charged to own_cap_ */
 			made_++;
 			imports_++;
 			((AGXAbiHandle *)out)->handle = bo->handle;
@@ -2994,6 +3074,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					/* T7.1 (e): the same honest wiring -- counted here, then the slot is gone from every later scan */
 					__atomic_fetch_add(&agx_leak_bytes, bo->bytes, __ATOMIC_RELAXED);
 					__atomic_fetch_add(&agx_leak_bos, 1u, __ATOMIC_RELAXED);
+					if (bo->imported) {     /* T7.2: the slot leaves the table: its wiring leaves the tally (the leak's */
+						imp_bytes_ -= bo->bytes;    /* bytes go on being the leak's own story: agx_leak_bytes above)    */
+					} else {
+						own_bytes_ -= bo->bytes;
+					}
 					bzero(bo, sizeof(*bo));
 					count_--;
 					break;
@@ -3007,6 +3092,11 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			freedBytes = bo->bytes;
 			freedOwned = !bo->imported;
 			freedCc = bo->cc;
+			if (bo->imported) {             /* T7.2: the wiring the free gives back, on the side the alloc took it */
+				imp_bytes_ -= bo->bytes;
+			} else {
+				own_bytes_ -= bo->bytes;
+			}
 			bzero(bo, sizeof(*bo));
 			count_--;
 		}
