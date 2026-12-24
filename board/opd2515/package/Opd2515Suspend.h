@@ -29,12 +29,17 @@ int      opd2515_suspend_copy_fail(Opd2515SuspendFail *out);
 // 1 when boot-arg opd-sleep-en=1 (macOS sleep → sequencer). Default 0.
 uint32_t opd2515_suspend_sleep_enabled(void);
 
-// Flip to 1 when enterPlatformSleep is replaced with real SS3 + PMIC RTC WDT.
-// Until then suspend_go() fake-sleeps (prepare/off → immediate Resuming).
+// Flip to 1 only from `s6 sleep on` (PWR-03). opd-sleep-en alone stays fake.
 void opd2515_suspend_set_platform_live(uint32_t live);
 
-// STUB — see Opd2515Suspend.cpp for the fill-in contract (SS3 + PMIC RTC WDT).
+// Body of sequencer enterPlatformSleep: PlatformSleep → 0048 s2idle_enter.
 int opd2515_enter_platform_sleep(void);
+
+// Serial Hot-Toggle: leftover after `s6 sleep` (`on`/`off`/`status`). Always 1.
+int opd2515_suspend_handle_s6_sleep(const char *arg);
+
+// 1 when seqRequestCancel latched (freeze poll, IRQs off — no locks).
+uint32_t opd2515_suspend_cancel_latched(void);
 
 #ifdef __cplusplus
 }
