@@ -316,7 +316,7 @@ bash scripts/extract_vendor_fw.sh --for-build
 完整详细排错说明见 **[docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md)**，全新用户按以下 5 条命令顺序执行即可：
 
 ```bash
-# 1. 拉取 OPD2515 UniXNU Fork (3af1880) 并初始化子模块与 unixnu.local.toml
+# 1. 拉取 OPD2515 UniXNU Fork (15ed6ae) 并初始化子模块与 unixnu.local.toml
 bash scripts/setup_build.sh
 
 # 2. 生成内核配置并拉取锁定上游源码（确保 python3 >= 3.11）
