@@ -1,0 +1,23 @@
+# OPD2515 fork-side source pins (SEC-03 建议新增；验证脚本接线待后续任务)
+# 由指挥部 2026-12-24 封存，与 BASELINE.md 对应
+
+[unixnu]
+repo = "GuangYiDing/UniXNU"
+branch = "opd2515"
+commit = "15ed6ae"
+note = "含 pipe2 修复，setup_build.sh 同步钉扎"
+
+[unixnu.submodule.AppleKeyStoreState]
+repo = "UniXNU/AppleKeyStoreState"
+commit = "309cf58"
+note = "SEC-03 根因所在子模块（缺 case 84）"
+
+[adrenometal]
+repo = "GuangYiDing/AdrenoMetal"
+branch = "opd2515"
+commit = "c8365c7"
+
+[gbl_root_canoe]
+repo = "GuangYiDing/gbl_root_canoe"
+branch = "opd2515"
+commit = "121a168"

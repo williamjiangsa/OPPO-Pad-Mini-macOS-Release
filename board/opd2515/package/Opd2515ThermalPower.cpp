@@ -78,6 +78,9 @@ void sm8845_ufs_dump_diag(void);
 void sm8845_ufs_run_bench(void);
 uint64_t sm8845_ufs_get_io_ops(void);
 uint32_t sm8845_ufs_get_inflight(void);
+int sm8845_ufs_ah8_set_ms(uint32_t ms);
+uint32_t sm8845_ufs_ah8_get_ms(void);
+uint32_t sm8845_ufs_ah8_get_ahit(void);
 void sm8845_ufs_set_io_boost_hook(void (*fn)(void));
 int  opd2515_battery_chg_suspend(uint32_t sec);
 void opd2515_battery_chg_resume(void);
@@ -1756,6 +1759,8 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtc     = 35,
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
+    kCmdUfsAh8Status   = 38,
+    kCmdUfsAh8Set      = 39,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1876,6 +1881,18 @@ static void stage7Worker(void *, wait_result_t) {
         break;
     case kCmdUfsBench:
         sm8845_ufs_run_bench();
+        break;
+    case kCmdUfsAh8Set: {
+        const int rc = sm8845_ufs_ah8_set_ms(a0);
+        sm8845_usbcon_printf(
+            "\r\n[ufs] ah8 set rc=%d want_ms=%u ahit=%#x (on=10ms/0x0c0a, off=0, default_off) sysctl=kern.opd2515.ufs_ah8_ms\r\n",
+            rc, sm8845_ufs_ah8_get_ms(), sm8845_ufs_ah8_get_ahit());
+        break;
+    }
+    case kCmdUfsAh8Status:
+        sm8845_usbcon_printf(
+            "\r\n[ufs] ah8 want_ms=%u ahit=%#x (on=10ms/0x0c0a, off=0, default_off) sysctl=kern.opd2515.ufs_ah8_ms\r\n",
+            sm8845_ufs_ah8_get_ms(), sm8845_ufs_ah8_get_ahit());
         break;
     case kCmdRtcDump:
         opd2515_rtc_dump();
@@ -2077,6 +2094,24 @@ static int parseStage7Cmd(const char *line) {
     if (strcmp(line, "batt") == 0)               { dispatchStage7(kCmdBatt); return 1; }
     if (strcmp(line, "batt probe_susp") == 0)    { dispatchStage7(kCmdBattProbe); return 1; }
     if (strcmp(line, "batt prop70") == 0)        { opd2515_battery_probe_out_susp_ro(); return 1; }
+    if (strncmp(line, "ufs ah8", 7) == 0 && (line[7] == '\0' || line[7] == ' ')) {
+        const char *p = line + 7;
+        while (*p == ' ') p++;
+        if (*p == '\0' || strcmp(p, "status") == 0) {
+            dispatchStage7(kCmdUfsAh8Status);
+            return 1;
+        }
+        uint32_t ms = 0u;
+        if (strcmp(p, "on") == 0) {
+            ms = 10u; // PR #89 E3 timer; not "1" — numeric 1 means 1 ms
+        } else if (strcmp(p, "off") == 0) {
+            ms = 0u;
+        } else {
+            ms = parseU32(p);
+        }
+        dispatchStage7(kCmdUfsAh8Set, ms);
+        return 1;
+    }
     if (strcmp(line, "ufs diag") == 0 || strcmp(line, "ufs status") == 0) {
         sm8845_ufs_dump_diag();
         return 1;

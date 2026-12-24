@@ -64,7 +64,8 @@ inline const char *seqEndName(uint8_t reason) {
     }
 }
 
-// Fake-sleep guard: no registered drivers, or enterPlatformSleep is still a stub.
+// Fake-sleep guard: no registered drivers, or s2idle core still off
+// (`s6 sleep on` is what sets platformLive; opd-sleep-en alone does not).
 inline uint8_t seqComputeSkipPlatform(uint8_t n, uint8_t platformLive) {
     return (n == 0u || platformLive == 0u) ? 1u : 0u;
 }

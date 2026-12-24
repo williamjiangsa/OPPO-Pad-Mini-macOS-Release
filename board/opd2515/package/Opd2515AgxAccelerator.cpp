@@ -73,6 +73,8 @@
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include "Opd2515AgxBoHold.h"
+#include "Opd2515AgxRecovery.h"
+#include "Opd2515AgxRecoveryProto.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -1320,6 +1322,14 @@ static bool agx_stopping;
 static volatile uint64_t agx_leak_bytes;
 static volatile uint32_t agx_leak_bos;
 
+static opd2515_agx_rec::Machine gRec;
+static int recNop(void *) { return 0; }
+static opd2515_agx_rec::HwOps gRecOps = {
+    recNop, recNop, recNop, recNop, recNop, recNop, recNop, recNop, recNop,
+    1u, /* zapResident: ZAP already loaded on this board; do not re-SCM */
+    nullptr
+};
+
 static IOLock *
 agx_clients_lock_get(void)
 {
@@ -2200,6 +2210,11 @@ AGXDeviceUserClient::unmapAll(bool wait)
 		(void)gpu_->wait(last_, 2000);
 	}
 	idle = last_ == 0 || gpu_->done(last_);
+	if (!idle && opd2515_gpu_recovery_enabled()) {
+		/* GPU-06: hang with recovery on — keep BOs mapped (do not leak-account, do not release in-use). */
+		IOLog("agx: %s: fence %u never came: recovery on, buffers kept mapped\n", name_, last_);
+		return;
+	}
 	if (idle) {
 		invRetire(false);       /* KINV: the writable imports' lines after the last completion, before the unmap (A740 :448-455) */
 	}
@@ -3557,6 +3572,12 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	if (arguments == NULL || arguments->structureInputDescriptor != NULL || arguments->structureOutputDescriptor != NULL) {
 		return kIOReturnBadArgument;    /* (every v2 record is inline: the largest, Submit's, is 3104 bytes) */
 	}
+	if (opd2515_gpu_recovery_enabled() && opd2515_gpu_recovery_gate() != 0u) {
+		return kIOReturnNotReady;
+	}
+	if (opd2515_gpu_recovery_consume_hold(pid_)) {
+		(void)opd2515_gpu_recovery_report(opd2515_agx_rec::kCauseHang);
+	}
 	outSize = arguments->structureOutputSize;
 	header = (const uint32_t *)arguments->structureInput;
 	if (header != NULL && arguments->structureInputSize >= 8 && header[0] == kAGXTunnelMagic) {
@@ -4000,6 +4021,9 @@ AGXAccelerator::newUserClient(task_t owningTask, void * securityID, UInt32 type,
 		char who[33] = {};
 
 		proc_selfname(who, sizeof(who));
+		if (opd2515_gpu_recovery_enabled() && opd2515_gpu_recovery_gate() != 0u) {
+			return kIOReturnNotReady; /* recovering / lost: no new connection */
+		}
 		listed = agx_client_listed(who);
 		if (!listed) {
 			static volatile SInt32 agx_unlisted;
@@ -5092,5 +5116,90 @@ agx_probe_window(void)
 	}
 	agx_accelerator_withdraw("the probe's way down");
 }
+
+extern "C" uint32_t
+opd2515_gpu_recovery_enabled(void)
+{
+	return gRec.enabled ? 1u : 0u;
+}
+
+extern "C" int
+opd2515_gpu_recovery_set_enabled(uint32_t on)
+{
+	gRec.enabled = on ? 1u : 0u;
+	if (!gRec.enabled && gRec.gate == opd2515_agx_rec::kGateRecovering) {
+		gRec.gate = opd2515_agx_rec::kGateOpen;
+	}
+	opd2515_gpu_recovery_xnu_set_enabled(gRec.enabled);
+	return 0;
+}
+
+extern "C" uint32_t
+opd2515_gpu_recovery_gate(void)
+{
+	return gRec.gate;
+}
+
+extern "C" int
+opd2515_gpu_recovery_fault_test(int value)
+{
+	const uint8_t inj = opd2515_agx_rec::parseFaultTestWrite(value);
+	if (inj == opd2515_agx_rec::kInjectNone) return 22; /* EINVAL */
+	gRec.tests++;
+	if (!gRec.enabled) return 0; /* recorded; recover stays off */
+	return opd2515_gpu_recovery_report(opd2515_agx_rec::injectToCause(inj));
+}
+
+extern "C" int
+opd2515_gpu_recovery_fault_hold(int pid)
+{
+	if (!opd2515_agx_rec::faultHoldPidOk(pid)) return 22;
+	gRec.holdPid = pid;
+	gRec.holds++;
+	return 0;
+}
+
+extern "C" int
+opd2515_gpu_recovery_hold_pid(void)
+{
+	return gRec.holdPid;
+}
+
+extern "C" int
+opd2515_gpu_recovery_consume_hold(int pid)
+{
+	if (gRec.holdPid != 0 && gRec.holdPid == pid) {
+		gRec.holdPid = 0;
+		return 1;
+	}
+	return 0;
+}
+
+extern "C" int
+opd2515_gpu_recovery_report(uint32_t cause)
+{
+	return opd2515_agx_rec::recoverHang(gRec, gRecOps, static_cast<uint8_t>(cause));
+}
+
+extern "C" int
+opd2515_gpu_recovery_smmu_fault(uint32_t conn, uint64_t far)
+{
+	(void)far;
+	if (!gRec.enabled) return 0; /* Hot-Toggle: SMMU punish stays off */
+	opd2515_agx_rec::Plan p{};
+	opd2515_agx_rec::planSmmu(p, conn);
+	gRec.lastCause = opd2515_agx_rec::kCauseSmmu;
+	gRec.smmuPunish++;
+	gRec.reports++;
+	return 0;
+}
+
+extern "C" uint32_t opd2515_gpu_recovery_reports(void) { return gRec.reports; }
+extern "C" uint32_t opd2515_gpu_recovery_recoveries(void) { return gRec.recoveries; }
+extern "C" uint32_t opd2515_gpu_recovery_failures(void) { return gRec.failures; }
+extern "C" uint32_t opd2515_gpu_recovery_tests(void) { return gRec.tests; }
+extern "C" uint32_t opd2515_gpu_recovery_holds(void) { return gRec.holds; }
+extern "C" uint32_t opd2515_gpu_recovery_smmu_punish(void) { return gRec.smmuPunish; }
+extern "C" uint32_t opd2515_gpu_recovery_lost(void) { return gRec.lost ? 1u : 0u; }
 
 #endif /* XNU_TARGET_OS_OSX */

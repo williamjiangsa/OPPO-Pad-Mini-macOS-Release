@@ -34,6 +34,7 @@ extern "C" {
 #include "Opd2515Dp.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
+#include "Opd2515AgxRecovery.h"
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -108,6 +109,8 @@ extern volatile uint32_t opd2515_ufs_iokit_read_errors;
 void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
 int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
+int      sm8845_ufs_ah8_set_ms(uint32_t ms);
+uint32_t sm8845_ufs_ah8_get_ms(void);
 void     opd2515_esp_notify_rw_changed(void);
 const char *opd2515_root_policies_get_sha256(void);
 const char *opd2515_root_policies_get_content_sha256(void);
@@ -159,6 +162,10 @@ static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidLpm = {};
 static struct sysctl_oid       gOidGovIdleBackoff = {};
+static struct sysctl_oid       gOidUfsAh8Ms = {};
+static struct sysctl_oid       gOidGpuRecovery = {};
+static struct sysctl_oid       gOidGpuFaultTest = {};
+static struct sysctl_oid       gOidGpuFaultHold = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidUsbOtg = {};
@@ -633,6 +640,40 @@ static int sysctlThermalProfile(struct sysctl_oid *, void *, int, struct sysctl_
     return err;
 }
 
+static int sysctlGpuRecovery(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_gpu_recovery_enabled());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    return opd2515_gpu_recovery_set_enabled(static_cast<uint32_t>(val));
+}
+
+static int sysctlGpuFaultTest(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_gpu_recovery_tests());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    const int rc = opd2515_gpu_recovery_fault_test(val);
+    return (rc == 0) ? 0 : EINVAL;
+}
+
+static int sysctlGpuFaultHold(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_gpu_recovery_holds());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    const int rc = opd2515_gpu_recovery_fault_hold(val);
+    if (rc == 22) return EINVAL;
+    return (rc == 0) ? 0 : ESRCH;
+}
+
+static int sysctlUfsAh8Ms(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(sm8845_ufs_ah8_get_ms());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val < 0 || val > 1023) return EINVAL;
+    if (sm8845_ufs_ah8_set_ms(static_cast<uint32_t>(val)) != 0) return EIO;
+    return 0;
+}
+
 static int sysctlDdrAuto(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = opd2515_ddr_get_auto() ? 1 : 0;
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1012,6 +1053,10 @@ static void registerSysctls() {
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidLpm,         "lpm",          kRwIntRoot, opd2515_thermal_sysctl_lpm, "I", "macOS Low Power Mode bridge (0=restore user profile, 1=Balanced)");
     regChild(&gOidGovIdleBackoff, "gov_idle_backoff", kRwIntRoot, opd2515_thermal_sysctl_gov_idle_backoff, "I", "Governor idle DVFS backoff (0=OFF 12ms, 1=ON skip DVFS ~80ms when desktop idle; default OFF)");
+    regChild(&gOidUfsAh8Ms, "ufs_ah8_ms", kRwIntRoot, sysctlUfsAh8Ms, "I", "UFS Auto-Hibern8 idle timer in ms (0=OFF default, 10=connected-idle 0x0c0a, 1..1023; Hot-Toggle)");
+    regChild(&gOidGpuRecovery, "gpu_recovery", kRwIntRoot, sysctlGpuRecovery, "I", "GPU hang recovery (0=OFF default, 1=11-step recover; Hot-Toggle)");
+    regChild(&gOidGpuFaultTest, "gpu_fault_test", kRwIntRoot, sysctlGpuFaultTest, "I", "GPU fault inject (write 1=watchdog hang, 2=CP hang; read=count; default inert if gpu_recovery=0)");
+    regChild(&gOidGpuFaultHold, "gpu_fault_hold", kRwIntRoot, sysctlGpuFaultHold, "I", "GPU fault hold (write pid>1; next submit of that pid is the hang culprit)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");

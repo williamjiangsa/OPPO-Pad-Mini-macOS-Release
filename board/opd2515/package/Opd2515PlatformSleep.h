@@ -15,12 +15,15 @@ extern "C" {
 
 // Parses boot-args (opd-ss3-en / opd-sleep-poll-ms / opd-sleep-max-s), registers the
 // `pm platformsleep ...` console command and wires the PSCI + forensics hooks.
-// Idempotent. Calls opd2515_suspend_set_platform_live(1) once the configuration is
-// usable, which is what flips D's sequencer out of fake-sleep.
+// Idempotent. Does NOT set platform_live (Hot-Toggle: that is `s6 sleep on`).
 void opd2515_platform_sleep_init(void);
 
-// THE platform sleep. Blocks in the boot-CPU wake-source poll loop until a wake source
-// fires, the sequencer cancels, or the deadman expires.
+// PWR-03 Hot-Toggle. 1 = s2idle core may run; 0 = enter() refuses (default).
+void opd2515_platform_sleep_set_core(uint32_t on);
+uint32_t opd2515_platform_sleep_core_on(void);
+
+// THE platform sleep. Settle with SPMI poll, then 0048 opd2515_s2idle_enter().
+// Blocks until a wake source fires, the sequencer cancels, or the deadman expires.
 //   returns 0  -> slept and woke normally; sequencer proceeds to Resuming
 //   returns <0 -> refused to sleep / bailed out; sequencer still proceeds to Resuming
 //                 but records a platform fail
@@ -35,8 +38,7 @@ void opd2515_platform_sleep_resume_done(void);
 // for the duration of the sleep window. Default 0 = park + poll at the existing mode.
 uint32_t opd2515_platform_sleep_ss3_enabled(void);
 
-// 1 once init() found a usable configuration (and therefore told the sequencer the
-// platform hook is live).
+// 1 once `s6 sleep on` armed the core AND the poll/deadman config is usable.
 uint32_t opd2515_platform_sleep_armed(void);
 
 #ifdef __cplusplus

@@ -32,13 +32,16 @@ constexpr uint32_t kHwGatePollMs    = 50u; // assert_wait_timeout slice in sm884
 constexpr uint64_t kUfshcPhys = 0x01d84000ULL; // ufshc@1d84000 live.dts
 constexpr uint32_t kUfshcSize = 0x3000u;
 
-constexpr uint32_t kRegAhit     = 0x18u; // REG_AUTO_HIBERNATE_IDLE_TIMER (JESD223D; NOT in sm8845_ufs.c yet)
+constexpr uint32_t kRegCap      = 0x00u; // CAP; bit 23 = AUTOH8 (JESD223E 5.2.6)
+constexpr uint32_t kRegAhit     = 0x18u; // REG_AUTO_HIBERNATE_IDLE_TIMER
 constexpr uint32_t kRegIs       = 0x20u;
 constexpr uint32_t kRegHcs      = 0x30u;
+constexpr uint32_t kRegUtrlDbr  = 0x58u; // REG_UTRLDBR
 constexpr uint32_t kRegUicCmd   = 0x90u;
 constexpr uint32_t kRegUcmdArg1 = 0x94u;
 constexpr uint32_t kRegUcmdArg2 = 0x98u;
 constexpr uint32_t kRegUcmdArg3 = 0x9cu;
+constexpr uint32_t kRegHclkDiv  = 0xfcu; // Qualcomm vendor HCLKDIV (offset from PR #89; read-only check)
 
 constexpr uint32_t kHcsUcrdy = 1u << 3;
 constexpr uint32_t kIsUpms   = 1u << 4;
@@ -56,15 +59,126 @@ constexpr uint32_t kAhitTimerMask  = 0x3FFu;
 constexpr uint32_t kAhitScaleShift = 10u;
 constexpr uint32_t kAhitScale1ms   = 3u;
 
-inline uint32_t ahitEncodeMs(uint32_t ms) {
+constexpr uint32_t ahitEncodeMs(uint32_t ms) {
     if (ms == 0u) return 0u;
     if (ms > kAhitTimerMask) ms = kAhitTimerMask;
     return (kAhitScale1ms << kAhitScaleShift) | ms;
 }
 
-inline uint32_t ahitDecodeMs(uint32_t ahit) {
+constexpr uint32_t ahitDecodeMs(uint32_t ahit) {
     if (((ahit >> kAhitScaleShift) & 7u) != kAhitScale1ms) return 0u;
     return ahit & kAhitTimerMask;
+}
+
+// PWR-02: connected-idle Auto-Hibern8. 10 ms / 0x0c0a is the community E3 timer
+// (PR #89); it is NOT applied at boot. s2idle writes AHIT=0 then software UIC
+// (the former 1 ms pulse is removed — complementary rails, never both armed).
+constexpr uint32_t kAh8IdleMs             = 10u;
+constexpr uint32_t kAh8IdleAhit           = (kAhitScale1ms << kAhitScaleShift) | kAh8IdleMs; // 0x0c0a
+constexpr uint32_t kCapAutoh8             = 1u << 23;
+constexpr uint32_t kJedecCapOpd2515       = 0xd5c7031fu; // 0007 silicon dump ufshc@1d84000
+constexpr uint32_t kAh8DbrBeforeTimeoutMs = 500u;  // keep in sync with 0047 UFS_AH8_DBR_BEFORE_US
+constexpr uint32_t kAh8DbrAfterTimeoutMs  = 10u;   // keep in sync with 0047 UFS_AH8_DBR_AFTER_US
+constexpr uint32_t kAh8ProgWaiterCapMs    = 2000u; // run_cmd_slot anti-deadlock; keep in sync with 0047
+
+enum Ah8Reject : uint8_t {
+    kAh8Ok       = 0,
+    kAh8BadPtr   = 1,
+    kAh8BusFault = 2, // CAP or HCLKDIV reads 0xFFFFFFFF
+    kAh8NoAutoh8 = 3, // CAP.AUTOH8 clear (enable only)
+    kAh8MsRange  = 4, // > 1023
+    kAh8Unclocked= 5, // HCLKDIV[15:0]==0 while enabling
+};
+
+// JEDEC JESD223E 5.2.6 + PR #89 ufsAh8ValidateAndEncode. Disable (ms=0) is
+// allowed without AUTOH8 so s2idle can always force AHIT=0. Enable requires
+// AUTOH8, a live HCLKDIV, and a timer in 1..1023. Does not saturate.
+constexpr uint8_t ufsAh8ValidateAndEncode(uint32_t cap, uint32_t hclkdiv,
+                                          uint32_t reqMs, uint32_t *outReg) {
+    if (outReg == nullptr) return kAh8BadPtr;
+    if (cap == 0xffffffffu || hclkdiv == 0xffffffffu) return kAh8BusFault;
+    if (reqMs > kAhitTimerMask) return kAh8MsRange;
+    if (reqMs > 0u && (cap & kCapAutoh8) == 0u) return kAh8NoAutoh8;
+    if (reqMs > 0u && (hclkdiv & 0xffffu) == 0u) return kAh8Unclocked;
+    *outReg = ahitEncodeMs(reqMs);
+    return kAh8Ok;
+}
+
+constexpr bool ufsAh8WouldAccept(uint32_t cap, uint32_t hclkdiv, uint32_t reqMs) {
+    uint32_t ignored = 0u;
+    return ufsAh8ValidateAndEncode(cap, hclkdiv, reqMs, &ignored) == kAh8Ok;
+}
+
+static_assert(kAh8IdleAhit == 0x0c0au, "PR #89 E3 timer 10 ms -> AHIT 0x0c0a");
+static_assert(ahitEncodeMs(10u) == 0x0c0au, "scale=1ms | timer=10");
+static_assert(ahitEncodeMs(1u) == 0x0c01u, "legacy 1 ms encoding still valid as a number");
+static_assert(ufsAh8WouldAccept(kJedecCapOpd2515, 1u, 10u), "OPD2515 CAP.AUTOH8 + clocked HCLKDIV accepts 10 ms");
+static_assert(ufsAh8WouldAccept(kJedecCapOpd2515, 1u, 0u), "disable always accepted when MMIO is live");
+static_assert(!ufsAh8WouldAccept(kJedecCapOpd2515, 0u, 10u), "unclocked HCLKDIV rejects enable");
+static_assert(!ufsAh8WouldAccept(0xffffffffu, 1u, 10u), "all-ones CAP is a bus fault");
+static_assert(!ufsAh8WouldAccept(kJedecCapOpd2515, 1u, 1024u), "timer > 10 bits is rejected, not saturated");
+static_assert(!ufsAh8WouldAccept(0u, 1u, 10u), "no AUTOH8 rejects enable");
+static_assert(ufsAh8WouldAccept(0u, 1u, 0u), "disable does not require AUTOH8");
+
+// Modeled DBR wait (host tests / Gate C). Production wait is in 0047.
+struct Ah8Prog {
+    uint8_t  busy;       // 1 = run_cmd_slot must wait
+    uint32_t waitMs;
+    uint8_t  fail;       // 1 = before-timeout, AHIT must NOT be written
+    uint8_t  afterWarn;  // 1 = DBR still set after write; AHIT left as-is
+    uint32_t ahitWritten;
+};
+
+inline void ah8ProgInit(Ah8Prog &p) {
+    memset(&p, 0, sizeof(p));
+}
+
+// 1 = idle, ready to write AHIT; 0 = still waiting; -1 = timeout (do not write).
+inline int ah8WaitBeforeTick(Ah8Prog &p, uint32_t inflight, uint32_t dbr, uint32_t ucrdy, uint32_t dtMs) {
+    p.busy = 1u;
+    p.waitMs += dtMs;
+    if (inflight == 0u && dbr == 0u && ucrdy != 0u) {
+        p.waitMs = 0u;
+        return 1;
+    }
+    if (p.waitMs >= kAh8DbrBeforeTimeoutMs) {
+        p.fail = 1u;
+        p.busy = 0u;
+        return -1;
+    }
+    return 0;
+}
+
+inline void ah8MarkWritten(Ah8Prog &p, uint32_t ahit) {
+    p.ahitWritten = ahit;
+    p.waitMs = 0u;
+}
+
+// 1 = DBR clear after write; 0 = still waiting; 2 = timeout warning (AHIT already written).
+inline int ah8WaitAfterTick(Ah8Prog &p, uint32_t dbr, uint32_t dtMs) {
+    p.waitMs += dtMs;
+    if (dbr == 0u) {
+        p.busy = 0u;
+        p.waitMs = 0u;
+        return 1;
+    }
+    if (p.waitMs >= kAh8DbrAfterTimeoutMs) {
+        p.afterWarn = 1u;
+        p.busy = 0u;
+        return 2;
+    }
+    return 0;
+}
+
+// s2idle vs connected-idle: never arm both. hold=1 forces AHIT=0 for software UIC.
+struct Ah8Want {
+    uint32_t wantMs;     // 0 = OFF (default)
+    uint8_t  s2idleHold; // 1 while ufsPowerOff has forced AHIT=0
+};
+
+inline uint32_t ah8MsForHw(const Ah8Want &w) {
+    if (w.s2idleHold) return 0u;
+    return w.wantMs;
 }
 
 enum State : uint8_t {
