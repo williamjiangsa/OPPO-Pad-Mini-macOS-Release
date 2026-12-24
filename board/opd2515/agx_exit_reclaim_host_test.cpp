@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // GPU-03 host vectors (board/, not tests/: worker C occupies that tree).
-// Not registered in scripts/preflight_audit.py this ticket.
+// Registered in scripts/preflight_audit.py Gate C (3C).
 // Compile:
 //   clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 //     -I board/opd2515/package -o /tmp/agx_exit_reclaim_host_test \

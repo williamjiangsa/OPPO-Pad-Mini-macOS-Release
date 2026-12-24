@@ -580,6 +580,12 @@ struct WifiCtrlState {
     uint32_t          rssiReqOk = 0u;
     uint32_t          rssiReqFail = 0u;
     uint32_t          rssiSkip[opd2515_wifi_pace::kRssiVerdictCount] = {};
+    // 8e42b0e6 associated weak-signal refresh. Counters are per-verdict (zero-silence).
+    uint64_t          staUpAtMs = 0u;
+    uint64_t          roamScanLastMs = 0u;
+    opd2515_wifi_roam::BeaconSignal roamSignal = {};
+    uint32_t          roamScanOk = 0u;
+    uint32_t          roamSkip[opd2515_wifi_roam::kRoamVerdictCount] = {};
 
     // Queued requests from Opd2515WifiAwdl.cpp (protected by gWifi.lock)
     bool              pendAwdlCfg = false;
@@ -3101,6 +3107,9 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
         (void)wmiSendCmd(kWmiCmdPeerSetParam, pbuf, plen);
 
         gWifi.staState = OPD_STA_UP;
+        gWifi.staUpAtMs = wifiNowMs();
+        gWifi.roamScanLastMs = 0u;
+        gWifi.roamSignal.reset();
         gWifi.lastConnResult = OPD_WIFI_RES_OK;
         wifiApplyPostConnectParams();
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_OK, 0u,
@@ -4850,6 +4859,9 @@ void wifiDoDisconnect() {
     }
     gWifi.staReoPool.releaseAll();
     gWifi.staState = gWifi.vdevCreated ? OPD_STA_IDLE : OPD_STA_OFF;
+    gWifi.staUpAtMs = 0u;
+    gWifi.roamScanLastMs = 0u;
+    gWifi.roamSignal.reset();
     memset(&gWifi.wpa2, 0, sizeof(gWifi.wpa2));
     memset(&gWifi.sae, 0, sizeof(gWifi.sae));
     memset(gWifi.connSsid, 0, sizeof(gWifi.connSsid));
@@ -4976,7 +4988,8 @@ void wifiDoConnect(const PendingConnectReq &req) {
         if (gWifi.lock) IOLockLock(gWifi.lock);
         const uint64_t nowMs = wifiNowMs();
         const int found = opd2515_a80211::selectJoinBss(gWifi.aps, gWifi.numAps, req.ssid, req.ssidLen,
-                                                       req.hasBssid ? req.bssid : nullptr, nowMs);
+                                                       req.hasBssid ? req.bssid : nullptr, nowMs,
+                                                       opd2515_wifi_roam::kJoinRankV0141);
         if (found >= 0) {
             const Opd2515WifiBss &ap = gWifi.aps[found];
             ageMs = nowMs - ap.lastSeenMs;
@@ -5320,6 +5333,9 @@ void wifiDoConnect(const PendingConnectReq &req) {
         buildWmiPeerSetParamCmd(pbuf, 0u, gWifi.connBssid, kPeerParamAuthorize, 1u);
         (void)wmiSendCmd(kWmiCmdPeerSetParam, pbuf, sizeof(pbuf));
         gWifi.staState = OPD_STA_UP;
+        gWifi.staUpAtMs = wifiNowMs();
+        gWifi.roamScanLastMs = 0u;
+        gWifi.roamSignal.reset();
         gWifi.lastConnResult = OPD_WIFI_RES_OK;
         wifiApplyPostConnectParams();
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_OK, 0u, gWifi.connFreqMhz, gWifi.connAkm,
@@ -5438,6 +5454,52 @@ void wifiTickRssiRefresh(uint64_t nowMs) {
         gWifi.rssiReqFail++;
         sm8845_usbcon_printf("[wifi] beacon-RSSI refresh: WMI_REQUEST_STATS send FAILED (n=%u)\r\n",
                              gWifi.rssiReqFail);
+    }
+}
+
+// 8e42b0e6: associated BSS dropped through the Apple roam trigger → SSID-directed
+// background scan so selectJoinBss can pick a stronger peer. PWR-05 hold and T1
+// pace are untouched: this only arms pendScan, which the worker already skips
+// while s2idleHold is set.
+void wifiTickRoamRefresh(uint64_t nowMs) {
+    const bool associated = (gWifi.staState == OPD_STA_UP);
+    const bool hold = __atomic_load_n(&gWifi.s2idleHold, __ATOMIC_ACQUIRE) != 0u;
+    if (hold) gWifi.roamSignal.disarm();
+    const bool weakEdge = gWifi.roamSignal.update(gWifi.connRssiDbm, associated);
+    bool scanBusy = gWifi.scanActive;
+    if (gWifi.lock) IOLockLock(gWifi.lock);
+    scanBusy = scanBusy || gWifi.pendScan.pending;
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+    const uint32_t verdict = opd2515_wifi_roam::roamScanVerdict(
+        associated, hold, scanBusy, gWifi.staUpAtMs, gWifi.roamScanLastMs, nowMs, weakEdge);
+    if (verdict != opd2515_wifi_roam::kRoamScan) {
+        if (verdict < opd2515_wifi_roam::kRoamVerdictCount) gWifi.roamSkip[verdict]++;
+        return;
+    }
+    if (gWifi.connSsidLen == 0u || gWifi.connSsidLen > 32u) {
+        gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipNoEdge]++;
+        return;
+    }
+    if (gWifi.lock) IOLockLock(gWifi.lock);
+    if (gWifi.pendScan.pending || gWifi.scanActive) {
+        if (gWifi.lock) IOLockUnlock(gWifi.lock);
+        gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipBusy]++;
+        return;
+    }
+    memset(&gWifi.pendScan, 0, sizeof(gWifi.pendScan));
+    memcpy(gWifi.pendScan.ssids[0], gWifi.connSsid, gWifi.connSsidLen);
+    gWifi.pendScan.ssidLens[0] = gWifi.connSsidLen;
+    gWifi.pendScan.numSsids = 1u;
+    gWifi.pendScan.wildcard = false;
+    gWifi.pendScan.pending = true;
+    if (gWifi.lock) IOLockUnlock(gWifi.lock);
+    gWifi.roamScanLastMs = nowMs;
+    gWifi.roamScanOk++;
+    if (gWifi.roamScanOk <= 8u) {
+        sm8845_usbcon_printf("[wifi] roam bg-scan rssi=%d ssid=%.*s n=%u\r\n",
+                             static_cast<int>(gWifi.connRssiDbm),
+                             gWifi.connSsidLen, reinterpret_cast<const char *>(gWifi.connSsid),
+                             gWifi.roamScanOk);
     }
 }
 
@@ -5600,6 +5662,7 @@ void wifiWorkerLoop(void *, wait_result_t) {
         // Apple80211 RSSI stop reflecting the pre-join scan sample. Rides this tick - no
         // extra thread - and costs nothing while the AP's beacons keep arriving.
         wifiTickRssiRefresh(nowMs);
+        wifiTickRoamRefresh(nowMs);
 
         // Clear the wake latch BEFORE sampling the pend* flags: anything a producer queues
         // from here on either shows up in wifiHasPendingWork() below or re-sets the latch,
@@ -5694,6 +5757,7 @@ extern "C" void opd2515_wifi_s2idle_quiesce(void) {
     const uint8_t wasUp = (gWifi.staState == OPD_STA_UP) ? 1u : 0u;
     gWifi.s2idleWasUp = wasUp;
     __atomic_store_n(&gWifi.s2idleHold, 1u, __ATOMIC_RELEASE);
+    gWifi.roamSignal.disarm();
     __atomic_store_n(&gWifi.pendAbortScan, true, __ATOMIC_RELEASE);
     wifiWakeServiceLoop();
 }
@@ -6511,6 +6575,16 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             gWifi.rssiReqOk, gWifi.rssiReqFail,
             gWifi.rssiSkip[kRssiSkipNotAssociated], gWifi.rssiSkip[kRssiSkipRateLimited],
             gWifi.rssiSkip[kRssiSkipBeaconsFresh]);
+        sm8845_usbcon_printf(
+            "[wifi] roam: ok=%u skip(notUp=%u hold=%u young=%u busy=%u rate=%u noEdge=%u) lastMs=%llu\r\n",
+            gWifi.roamScanOk,
+            gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipNotUp],
+            gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipHold],
+            gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipYoung],
+            gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipBusy],
+            gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipRateLimit],
+            gWifi.roamSkip[opd2515_wifi_roam::kRoamSkipNoEdge],
+            (unsigned long long)gWifi.roamScanLastMs);
         return true;
     }
     if (strncmp(subcmd, "keepalive ", 10) == 0) {
