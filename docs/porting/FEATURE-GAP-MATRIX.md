@@ -63,8 +63,9 @@
 | **Wi-Fi 服务循环恒定唤醒** | Phase 1 **T1**：`radioOff` + 退避（`Opd2515Wifi.h` / `Opd2515Wifi.cpp`） | **主机测试通过** | 等待 **V2** E3 | **P1 最高** |
 | **链路质量从不上报** | Phase 1 **T2**：`ifnet_set_link_quality`（`Opd2515WifiNet.cpp:36,151`） | **主机测试通过** | 等待 **V1** | **P1 最高** |
 | **GPU hang 时故意泄漏 wired 内存** | `Opd2515AgxAccelerator.cpp:2133-2138`，注释 "leaked on purpose" | **未实现** | 计数器/恢复见 **T9/GPU-06**；无 Phase 1 修复 | P1（加计数器） |
-| **pipe2 系统调用 ABI**（OPPO **#100** / UniXNU **#428**） | 钉扎 `UNIXNU@3af1880` 仍 `copyout` 且未填 `retval`（见 `COMMUNITY-INTEL.md`）；`os.pipe()`/`subprocess` EBADF | **未实现** | Phase 2 **DEV-01**；影响 Codex/Python/Homebrew | **P0** |
-| **SEP / P-256 凭据**（UniXNU **#413**；OPPO **#97**） | `SecureEnclave.isAvailable` 为 true 但 SE 密钥创建失败；改密 AKS `0xe00002c7`；`board.toml` 无硬件 SEP | **未实现** | Phase 2 **SEC** 线；**不得伪造** SE 能力 | **P0** |
+| **pipe2 系统调用 ABI**（OPPO **#100**） | 钉扎 `UNIXNU@3af1880` 仍 `copyout` 且未填 `retval`（见 `COMMUNITY-INTEL.md`；**UniXNU #428 网页 404，非有效 issue**）；`os.pipe()`/`subprocess` EBADF | **未实现** | Phase 2 **DEV-01**；影响 Codex/Python/Homebrew | **P0** |
+| **SEP / P-256 / AKS 凭据**（OPPO **#97** / **#114**） | 改密 AKS `0xe00002c7`（#97）；管理员授权 `ODErrorCredentialsMethodNotSupported`（#114，`acm_fastsim=1`）；`board.toml` 无硬件 SEP | **未实现** | Phase 2 **SEC**（[SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md)）；**不得伪造** SE 能力 | **P0** |
+| **隐私与安全管理员密码验证**（OPPO **#114**） | `board.toml:208` `acm_fastsim=1` → OD 拒绝 ShadowHash（E1，B 定位） | **未实现** | SEC-02/SEC-03；与上一行同源，单独跟踪 UI 复现 | **P0** |
 | **`UNIXNU_COMMIT` 文档/脚本一致** | Phase 1 **T0.1** 对齐 | **主机测试通过** | 维持与 `setup_build.sh` 一致即可 | P0（一行修复） |
 
 ### 附：Phase 1 优化任务五档状态（对齐 `PHASE2-PLAN.md` 第零部分）

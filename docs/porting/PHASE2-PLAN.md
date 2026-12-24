@@ -116,7 +116,7 @@
 | # | 任务 | 执行内容 | 工人 |
 |---|---|---|---|
 | SEC-01 | 生态专项测试矩阵 | 建立并执行：Apple ID（登录/2FA/重启保持）、iCloud Drive/Photos、App Store、iMessage、FaceTime、钥匙串、高级数据保护（调研）、AirDrop、Handoff、Instant Hotspot、FileVault（评估）共 12 项，逐项 PASS/FAIL/BLOCKED+证据 | A（脚本与记录）|
-| SEC-02 | SEP/P-256 根因 | 调研 UniXNU #413：系统认为 Secure Enclave 可用但 P-256 密钥生成失败 → Codex 远程授权失败。分析 AppleKeyStore/SecureToken 路径，确认「能力是否被错误上报」；评估高通安全环境（QSEE/TrustZone）与苹果接口的真实兼容面 | B |
+| SEC-02 | SEP/P-256 根因 | 分析 AppleKeyStore/SecureToken/ACM 路径，确认「能力是否被错误上报」；评估 QSEE/TrustZone 与苹果接口兼容面。**备注**：UniXNU **#413 经查不存在**（`issues/413` HTTP 404，见 `COMMUNITY-INTEL.md`），立项依据改为本仓 **#97** / **#114**，见 [SEC-SEP-ANALYSIS.md](./SEC-SEP-ANALYSIS.md) | B |
 | SEC-03 | 本地密码修改（OPPO #97） | 复现→定位（大概率与 SEC-02 同根：SecureToken 依赖 SEP）→修复或给出依赖结论 | B |
 | SEC-04 | 安全边界文档 | 输出《本设备账户安全边界》：哪些有真实硬件保护、哪些是软件模拟、哪些不可用；**红线：不伪造安全能力** | B |
 
