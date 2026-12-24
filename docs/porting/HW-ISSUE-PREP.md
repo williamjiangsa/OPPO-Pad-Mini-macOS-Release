@@ -10,7 +10,7 @@
 
 | Issue | 状态 | PHASE2 承接 | 本 worktree 相对 `origin/main` |
 |-------|------|-------------|--------------------------------|
-| [#105](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/105) 扬声器假立体声/破音 | **open**（立体声部分 maintainer 称已在 main 修复） | A 核实 → **C/D** | **未含** `240f12d`（`Opd2515Tfa9866Proto.h` 不存在）；`runTfaInit()` 仍双写 `0x0210` |
+| [#105](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/105) 扬声器假立体声/破音 | **open**（**立体声部分已合入，待真机 E3**；破音仍 open） | **D** 破音 → **C** 验收 | 本地 **`97a7f7d`**（D cherry-pick `240f12d`）：`0x34→0x0210` / `0x35→0x0211`，`Opd2515Tfa9866Proto.h` + Gate C 单测 |
 | [#99](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/99) Pencil 3 Pro 断续/误抬 | **open** | **D** | 驱动侧已有 **3 帧 inRange 迟滞**（与 Issue 标题一致） |
 | [#80](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/80) 密集环境 AirDrop 不稳 | **open** | **C** | AWDL 8 槽 + ADDBA 路径在树内；**无** 评论中 `awdlfix18` 大补丁 |
 
@@ -33,13 +33,15 @@
 
 | 路径 | 行号/说明 |
 |------|-----------|
-| `board/opd2515/package/Opd2515Rproc.cpp` | `runTfaInit()` **:3202–3227** — 两颗 TFA9866 均 `bus.write16(a, 0x22u, 0x0210u)`（**与 #105 报告一致，未修复**） |
+| **`board/opd2515/package/Opd2515Tfa9866Proto.h`** | 左右 TFA9866 **RX slot** 常量（**0x34→0x0210、0x35→0x0211**） |
+| `board/opd2515/package/Opd2515Rproc.cpp` | `runTfaInit()` 按功放地址选用 **`Opd2515Tfa9866Proto`**，**不再**双写 `0x0210`（**`97a7f7d`**） |
+| `tests/tfa9866_host_test.cpp` | Gate C 同源主机单测（随 #105 cherry-pick） |
 | `board/opd2515/package/qcom/ShengAudioReach.c` | `ar_config_speaker_device_sd` / **I2S_SD1** — ADSP **下发** MI2S 数据线，与功放 **RX slot** 是不同层 |
 | `board/opd2515/package/Opd2515Stage6.cpp` | 串口 `rproc tfa` 读写、扬声器先起再麦（`L-19` 相关注释） |
 | `docs/LESSONS_LEARNED.md` **L-19** | `pmset` **Speaker** 断言 — 功耗/消融禁在活跃音频流时 `rproc audio stop` |
 | `scripts/pwr_ablation.py` | L-19 Speaker 门禁（与 #105 播放测试互斥，验收需 idle） |
 
-**`origin/main`（非本分支）**：commit **`240f12d`** — `fix(audio): assign distinct I2S RX slots to dual TFA9866 speakers (#105)`。
+**合入记录**：上游 **`240f12d`** → 编排线本地 **`97a7f7d`**（工人 D cherry-pick，2026-12-24）。**立体声**：主机单测已通过，**待真机 E3**（双声道 / `rproc tfa dump` 右槽 `0x0211`）。**破音（>13/16）**：Issue **仍 open**，未在本提交范围内。
 
 ### 一加参考仓（`/Users/mac/Project/onepluspad-2pro-macos`）
 
@@ -49,7 +51,7 @@
 
 | 子问题 | 证据级 | 假设 | 建议工人 |
 |--------|--------|------|----------|
-| 假立体声 | **E2**（Issue 寄存器 + 在线 `w 35 22 0211` + main 已有修复提交） | **cherry-pick / 合并 `240f12d`** 到发布线；Gate C：`tests/tfa9866_host_test.cpp` | **C**（移植已写好补丁） |
+| 假立体声 | **E2**（Issue 寄存器 + 在线 `w 35 22 0211`；代码已 **`97a7f7d`**） | **待真机 E3**：立体声听感 + 串口 `rproc tfa dump 35` 确认 **0x22=0x0211** | **C** 组织 E3；通过后可在 Issue 注释/request 关闭子项 ① |
 | 高音量破音 | **E0–E1** | OTP 已保 48k/32fs；可能需 **限幅/DCDC/温度曲线**（dump 中 `0x70–0x7c` 等），**禁止**盲写功放保护寄存器 | **D**（需 E2：播放 + 示波/失真复现后再改） |
 
 ---
@@ -163,7 +165,7 @@ git -C /Users/mac/Project/onepluspad-2pro-macos show a50ccdaf --stat
 
 | Issue | 首选 | 次选 | 阻塞/依赖 |
 |-------|------|------|-----------|
-| #105 | **C** 合并 `240f12d` | **D** 破音 E2 | 本 orch 分支落后 main；破音需实机 |
+| #105 | **C** 立体声 E3 验收 | **D** 破音 E2 | 立体声已 **`97a7f7d`**；破音仍 open |
 | #99 | **D** | A 审一加 `7cd482ef`/`305c16b3` | 真机 Pencil + 笔记 App |
 | #80 | **C** | B 若 kickout 需固件 RCA | 勿与 T1 pace / #81 睡眠改码纠缠；密集环境 E3 |
 
