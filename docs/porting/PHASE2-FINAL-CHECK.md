@@ -344,4 +344,38 @@ Phase 2 段原只写到「OTA IPSW Range 校验」，**后半批缺失**。本�
 
 ---
 
+## 八、合并验证（面板并入全部工人后终跑）
+
+> 终跑分支：`sh/orch/orch_my13vh8p_9vc3o9/C`。终跑前 `git status --short` 为空，无 `AA/UU` 冲突残留；`scripts/preflight_audit.py` 与本文均无 `<<<<<<< / ======= / >>>>>>>` 标记。本轮只验证合并树并记录数字，未改动 `scripts/preflight_audit.py` 与测试源码。
+
+### 8.1 全量门禁
+
+| 门禁 | 命令 | 精确结果 | 结论 |
+|---|---|---|---|
+| PR 卫生 | `python3 scripts/check_pr_hygiene.py --base origin/main --head HEAD` | `changed=263`；`run_gate_c=True`；**PASSED (0 errors, 12 warning(s))** | ✅ 全绿。12 warnings 仍为高影响路径 / 单 PR 跨 9 硬件驱动子系统提醒，非红项 |
+| Gate C | `python3 scripts/preflight_audit.py --public --gate-c-only --no-cache` | **SUMMARY: 84 passed (0 cached), 1 skipped**；`ALL PRE-FLIGHT GATES PASSED (100% GREEN)` | ✅ 全绿。唯一 skip：`kbd_rime_host_test`，原因是本机缺 librime headers；环境性跳过，不是改动失败 |
+| Apple pins | `python3 scripts/apple_pins.py --verify-pins` | **PASS: 19 pin fields match frozen 26C5035r literals** | ✅ 19/19 通过 |
+
+### 8.2 九个新 host test 直接编译/运行终跑
+
+| host test | 直接执行方式 | 结果 |
+|---|---|---|
+| pipe2 | `python3 tests/test_pipe2_abi.py` | ✅ **PASS**：`Ran 10 tests`，`OK (skipped=1)`；skip 为「无 UniXNU checkout」环境限制，不改变合并树 pipe2 pin/测试语义通过 |
+| ufs_suspend | `clang++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -I board/opd2515/package -I tools/tablet/OPDUnlock tests/ufs_suspend_host_test.cpp -o ufs_suspend && ./ufs_suspend` | ✅ **PASS**：`ufs_suspend_host_test: ALL PASS (19/19 suites)` |
+| agx_recovery | 同上，编译 `board/opd2515/agx_recovery_host_test.cpp` | ✅ **PASS**：`agx_recovery_host_test: PASS` |
+| agx_exit_reclaim | 同上，编译 `board/opd2515/agx_exit_reclaim_host_test.cpp` | ✅ **PASS**：default ON、defer vs leak、T7.1 zero、GPU-06 no in-use |
+| wifi_roam | 同上，编译 `board/opd2515/wifi_roam_host_test.cpp` | ✅ **PASS**：legacy lock、`8e42b0e6` rank、hold-gated refresh |
+| usb_role | 同上，编译 `board/opd2515/usb_role_host_test.cpp` | ✅ **PASS**：`8e85e37b` UFP-DFP-UFP、fail bar、usbcon-resume gate |
+| stylus_lift | 同上，编译 `board/opd2515/stylus_lift_host_test.cpp` | ✅ **PASS**：3×8333µs=25.0ms lock、40ms window、ignore-invalid |
+| agx_bo_hist | 同上，编译 `board/opd2515/agx_bo_hist_host_test.cpp` | ✅ **PASS**：edges + 1.25/1.50/1.75/2.00 distinct + H-A vs H-B |
+| tfa9866 | 同上，编译 `tests/tfa9866_host_test.cpp` | ✅ **PASS**：2/2 suites；stereo L/R I2S slot mapping、fail-closed invalid addr；含 PWR-05 resume/periph |
+
+### 8.3 修复与残留
+
+- **无需现场修复**：上述三项全量门禁与九个直接 host test 均已一次通过；本轮没有为了“变绿”修改 `board/**`、`tests/**`、驱动源码或外部仓。
+- **非红项记录**：`kbd_rime_host_test` 的 skip 来自本机 librime headers 缺失；`pipe2` Python 用例里 1 个 skip 来自本机无 UniXNU checkout 的环境判断，不表示当前 pin 不含 pipe2 修复（本仓 `UNIXNU_COMMIT=15ed6ae` 已记录且 Gate C 全绿）。
+- **推送边界**：本验证只在本地 worktree 进行；未 push、未部署、未刷写任何设备。
+
+---
+
 *关联：[PHASE2-PLAN.md](./PHASE2-PLAN.md)、[FEATURE-GAP-MATRIX.md](./FEATURE-GAP-MATRIX.md)、[PHASE1-RUNBOOK.md](./PHASE1-RUNBOOK.md)、[CI-REGISTRATION.md](./CI-REGISTRATION.md)、[TELEMETRY-FIX-REPORT.md](./TELEMETRY-FIX-REPORT.md)、[SECURITY-BOUNDARY.md](./SECURITY-BOUNDARY.md)、[GPU-01-RCA.md](./GPU-01-RCA.md)。*
