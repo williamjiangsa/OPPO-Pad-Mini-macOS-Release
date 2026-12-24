@@ -35,6 +35,7 @@ extern "C" {
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515AgxRecovery.h"
+#include "Opd2515AgxExitReclaim.h"
 
 extern "C" {
 void     sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
@@ -166,6 +167,7 @@ static struct sysctl_oid       gOidUfsAh8Ms = {};
 static struct sysctl_oid       gOidGpuRecovery = {};
 static struct sysctl_oid       gOidGpuFaultTest = {};
 static struct sysctl_oid       gOidGpuFaultHold = {};
+static struct sysctl_oid       gOidGpuExitReclaim = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidUsbOtg = {};
@@ -656,6 +658,14 @@ static int sysctlGpuFaultTest(struct sysctl_oid *, void *, int, struct sysctl_re
     return (rc == 0) ? 0 : EINVAL;
 }
 
+static int sysctlGpuExitReclaim(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_gpu_exit_reclaim_enabled());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    return opd2515_gpu_exit_reclaim_set_enabled(static_cast<uint32_t>(val));
+}
+
 static int sysctlGpuFaultHold(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_gpu_recovery_holds());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1057,6 +1067,7 @@ static void registerSysctls() {
     regChild(&gOidGpuRecovery, "gpu_recovery", kRwIntRoot, sysctlGpuRecovery, "I", "GPU hang recovery (0=OFF default, 1=11-step recover; Hot-Toggle)");
     regChild(&gOidGpuFaultTest, "gpu_fault_test", kRwIntRoot, sysctlGpuFaultTest, "I", "GPU fault inject (write 1=watchdog hang, 2=CP hang; read=count; default inert if gpu_recovery=0)");
     regChild(&gOidGpuFaultHold, "gpu_fault_hold", kRwIntRoot, sysctlGpuFaultHold, "I", "GPU fault hold (write pid>1; next submit of that pid is the hang culprit)");
+    regChild(&gOidGpuExitReclaim, "gpu_exit_reclaim", kRwIntRoot, sysctlGpuExitReclaim, "I", "GPU process-exit BO reclaim (1=ON default, 0=legacy leak-on-purpose; correctness escape)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");

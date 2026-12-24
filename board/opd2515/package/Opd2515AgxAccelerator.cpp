@@ -75,6 +75,8 @@
 #include "Opd2515AgxBoHold.h"
 #include "Opd2515AgxRecovery.h"
 #include "Opd2515AgxRecoveryProto.h"
+#include "Opd2515AgxExitReclaim.h"
+#include "Opd2515AgxExitReclaimProto.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -1322,6 +1324,31 @@ static bool agx_stopping;
 static volatile uint64_t agx_leak_bytes;
 static volatile uint32_t agx_leak_bos;
 
+// GPU-03: kernel-owned BOs waiting on a fence after clientClose. Default ON.
+static volatile uint32_t agx_exit_reclaim = 1u;
+static volatile uint64_t agx_exit_pend_bytes;
+static volatile uint32_t agx_exit_pend_bos;
+static volatile uint64_t agx_exit_freed_bytes;
+static IOLock *agx_exit_lock;
+static thread_call_t agx_exit_call;
+
+struct AgxExitDefer {
+	const AGXGpu *gpu;
+	uint32_t space;
+	uint32_t last;
+	AGXBo *bos;
+	uint32_t n;
+	uint32_t cap;
+	uint64_t bytes;
+	AgxExitDefer *next;
+};
+static AgxExitDefer *agx_exit_head;
+
+static bool agx_free_wired_bo(IOMemoryDescriptor *memory, IOMemoryDescriptor *view,
+    AgxBoHoldNode *hold, uint64_t bytes, bool owned, bool cc);
+static void agx_exit_drain(thread_call_param_t, thread_call_param_t);
+static void agx_exit_arm(void);
+
 static opd2515_agx_rec::Machine gRec;
 static int recNop(void *) { return 0; }
 static opd2515_agx_rec::HwOps gRecOps = {
@@ -1456,7 +1483,7 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn live(uint32_t method, const void * in, void * out, const AGXSubmitView * view = NULL);
 	AGXBo * find(uint64_t handle);
 	AGXBo * slot(void);
-	void unmapAll(bool wait);
+	uint8_t unmapAll(bool wait, bool closing);
 	void ownRefused(uint64_t bytes);         /* T7.2: one mBoAlloc the owned cap refused (counts, names the first) */
 	bool shut(void);
 	bool releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc = false);
@@ -1862,6 +1889,12 @@ AGXDeviceUserClient::usbconDump(void)
 	    "[agx] END clients=%u busy=%u own_total=%lluMB imp_total=%lluMB leak=%lluMB/%u refus_total=%llu\r\n", total, busy,
 	    (unsigned long long)(ownAll >> 20), (unsigned long long)(impAll >> 20),
 	    (unsigned long long)(leakB >> 20), leakN, (unsigned long long)refusAll);
+	const uint64_t pendB = __atomic_load_n(&agx_exit_pend_bytes, __ATOMIC_RELAXED);
+	const uint32_t pendN = __atomic_load_n(&agx_exit_pend_bos, __ATOMIC_RELAXED);
+	const uint64_t freedB = __atomic_load_n(&agx_exit_freed_bytes, __ATOMIC_RELAXED);
+	sm8845_usbcon_printf("[agx] reclaim on=%u pend=%lluMB/%u freed=%lluMB\r\n",
+	    __atomic_load_n(&agx_exit_reclaim, __ATOMIC_ACQUIRE),
+	    (unsigned long long)(pendB >> 20), pendN, (unsigned long long)(freedB >> 20));
 }
 
 extern "C" void opd2515_agx_usbcon_dump(void);
@@ -2163,6 +2196,15 @@ AGXDeviceUserClient::releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor *
 		dropViews(view);
 		view->release();
 	}
+	return agx_free_wired_bo(memory, NULL, hold, bytes, owned, cc);
+}
+
+static bool
+agx_free_wired_bo(IOMemoryDescriptor * memory, IOMemoryDescriptor * view, AgxBoHoldNode * hold, uint64_t bytes, bool owned, bool cc)
+{
+	if (view != NULL) {
+		view->release();
+	}
 	if (hold != NULL) {
 		if (agx_bo_hold_drop_bo(hold)) {
 			__atomic_add_fetch(&agx_retire_q.sync_freed, 1, __ATOMIC_RELAXED);
@@ -2170,12 +2212,15 @@ AGXDeviceUserClient::releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor *
 		}
 		return true;
 	}
+	if (memory == NULL) {
+		return true;
+	}
 	if (owned && agx_wc_explicit() && !cc) {
 		IOBufferMemoryDescriptor * b = OSDynamicCast(IOBufferMemoryDescriptor, memory);
 
 		(void)agx_bo_attr(memory, round_page_64(bytes), VM_WIMG_USE_DEFAULT, false);
 		if (b != NULL && b->getBytesNoCopy() != NULL) {
-			agx_push(b->getBytesNoCopy(), (size_t)round_page_64(bytes));   /* (no line of it outlives it) */
+			agx_push(b->getBytesNoCopy(), (size_t)round_page_64(bytes));
 		} else {
 			agx_clean_range(memory, 0, round_page_64(bytes), true);
 		}
@@ -2190,18 +2235,17 @@ AGXDeviceUserClient::releaseBo(IOMemoryDescriptor * memory, IOMemoryDescriptor *
  * to 2 s when `wait`. A fence that never comes (a hang) leaves the buffers mapped and wired and the space kept: nothing the
  * GPU may still touch goes back to the VM (Adreno740 clientClose, NativeAdrenoPublish.cpp:577-583).
  */
-void
-AGXDeviceUserClient::unmapAll(bool wait)
+uint8_t
+AGXDeviceUserClient::unmapAll(bool wait, bool closing)
 {
-	bool idle;
+	using namespace opd2515_agx_exit;
 
 	if (stopped_ || gpu_ == NULL) {
-		return;
+		return kExitReleaseIdle;
 	}
 	if (made_ != 0 || submits_ != 0) {
 		uint64_t ns = 0;
 
-		/* what the process did with the GPU, once, where the connection gives it back (a close, or the GPU's way down) */
 		absolutetime_to_nanoseconds(look_, &ns);
 		IOLog("agx: %s: used space %u: %u buffers made (%u imported), %u submissions (%llu IBs; %llu us looking at page "
 		    "attributes), last fence %u\n", name_, space_, made_, imports_, submits_, ibs_, ns / 1000, last_);
@@ -2209,25 +2253,25 @@ AGXDeviceUserClient::unmapAll(bool wait)
 	if (wait && last_ != 0 && !gpu_->done(last_)) {
 		(void)gpu_->wait(last_, 2000);
 	}
-	idle = last_ == 0 || gpu_->done(last_);
-	if (!idle && opd2515_gpu_recovery_enabled()) {
-		/* GPU-06: hang with recovery on — keep BOs mapped (do not leak-account, do not release in-use). */
-		IOLog("agx: %s: fence %u never came: recovery on, buffers kept mapped\n", name_, last_);
-		return;
+	const uint8_t idle = (last_ == 0 || gpu_->done(last_)) ? 1u : 0u;
+	const uint8_t recOn = opd2515_gpu_recovery_enabled() ? 1u : 0u;
+	const uint8_t recm = opd2515_gpu_exit_reclaim_enabled() ? 1u : 0u;
+	const uint8_t act = exitAction(recm, recOn, idle, closing ? 1u : 0u);
+
+	if (act == kExitKeepMapped || act == kExitDeferPending) {
+		IOLog("agx: %s: fence %u live: %s (no in-use release, leak+=0)\n", name_, last_,
+		    act == kExitDeferPending ? "exit-reclaim defer" : "recovery keep-mapped");
+		stopped_ = true;
+		return act;
 	}
 	if (idle) {
-		invRetire(false);       /* KINV: the writable imports' lines after the last completion, before the unmap (A740 :448-455) */
+		invRetire(false);
 	}
 	for (uint32_t i = 0; idle && i < cap_; i++) {
 		if (bos_[i].handle != 0 && bos_[i].iova != 0) {
 			if (gpu_->unmap(space_, bos_[i].iova, bos_[i].bytes) != 0 && opd2515_gpu_tlbkeep()) {
-				/*
-				 * PUD-G2 (pudding fc83e188), icegpu_tlbkeep=1: the TLB did not say it had forgotten them: the
-				 * pages stay the GPU's (leaked on purpose, wired), not given back with the rest at shut()
-				 */
 				IOLog("agx: %s: BO %llu (%llu bytes at %#llx): the unmap's TLB sync did not finish: its pages are kept "
 				    "(icegpu_tlbkeep)\n", name_, bos_[i].handle, bos_[i].bytes, bos_[i].iova);
-				/* T7.1 (e): keep the wired count honest -- these pages leave the [agx] per-BO scan (memory == NULL) but stay wired */
 				__atomic_fetch_add(&agx_leak_bytes, bos_[i].bytes, __ATOMIC_RELAXED);
 				__atomic_fetch_add(&agx_leak_bos, 1u, __ATOMIC_RELAXED);
 				bos_[i].memory = NULL;
@@ -2240,27 +2284,25 @@ AGXDeviceUserClient::unmapAll(bool wait)
 	if (idle) {
 		gpu_->space_destroy(space_);
 	} else {
-		IOLog("agx: %s: fence %u never came: its buffers and GPU space are kept\n", name_, last_);
+		IOLog("agx: %s: fence %u never came: its buffers and GPU space are kept (legacy leak)\n", name_, last_);
 		uint64_t kept = 0;
 		uint32_t keptBos = 0;
 		for (uint32_t i = 0; i < cap_; i++) {
-			/* T7.1 (e): account the hang's kept wiring before the slots leave the [agx] per-BO scan */
 			if ((bos_[i].handle != 0 || bos_[i].memory != NULL) && bos_[i].bytes != 0) {
 				kept += bos_[i].bytes;
 				keptBos++;
 			}
-			bos_[i].memory = NULL;  /* (leaked on purpose: wired, still in the GPU's tables) */
+			bos_[i].memory = NULL;
 			bos_[i].view = NULL;
 			bos_[i].hold = NULL;
 			bos_[i].handle = 0;
 		}
 		__atomic_fetch_add(&agx_leak_bytes, kept, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&agx_leak_bos, keptBos, __ATOMIC_RELAXED);
-		/* T7.2: deliberately no own_bytes_/imp_bytes_ change here: the hang's bytes stay charged (still wired, still this
-		 * connection's until it is gone); stopped_ means it can never allocate again, so the cap costs it nothing */
 		count_ = 0;
 	}
 	stopped_ = true;
+	return act;
 }
 
 /* the GPU's way down (agx_clients_lock held): this connection gives the GPU back now; its calls answer not ready from here */
@@ -2269,17 +2311,135 @@ AGXDeviceUserClient::stop(void)
 {
 	IOLockLock(lock_);
 	if (live_ && !closed_) {
-		unmapAll(true);
+		(void)unmapAll(true, false);
 	}
 	IOLockUnlock(lock_);
+}
+
+static void
+agx_exit_arm(void)
+{
+	if (agx_exit_lock == NULL) {
+		IOLock *lk = IOLockAlloc();
+		if (lk != NULL && !OSCompareAndSwapPtr(NULL, lk, (void * volatile *)&agx_exit_lock)) {
+			IOLockFree(lk);
+		}
+	}
+	if (agx_exit_call == NULL) {
+		thread_call_t tc = thread_call_allocate(agx_exit_drain, NULL);
+		if (tc != NULL && !OSCompareAndSwapPtr(NULL, tc, (void * volatile *)&agx_exit_call)) {
+			thread_call_free(tc);
+		}
+	}
+	if (agx_exit_call != NULL) {
+		uint64_t iv = 0;
+		nanoseconds_to_absolutetime(20ull * 1000000ull, &iv);
+		(void)thread_call_enter_delayed(agx_exit_call, mach_absolute_time() + iv);
+	}
+}
+
+static void
+agx_exit_push(const AGXGpu *gpu, uint32_t space, uint32_t last, AGXBo *bos, uint32_t n, uint32_t cap, uint64_t bytes)
+{
+	AgxExitDefer *d = IONewZero(AgxExitDefer, 1);
+
+	if (d == NULL) {
+		/* Cannot transfer: do not release in-use pages. Account as T7.1 leak. */
+		__atomic_fetch_add(&agx_leak_bytes, bytes, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&agx_leak_bos, n, __ATOMIC_RELAXED);
+		if (bos != NULL) {
+			IODelete(bos, AGXBo, cap);
+		}
+		return;
+	}
+	d->gpu = gpu;
+	d->space = space;
+	d->last = last;
+	d->bos = bos;
+	d->n = n;
+	d->cap = cap;
+	d->bytes = bytes;
+	agx_exit_arm();
+	if (agx_exit_lock != NULL) {
+		IOLockLock(agx_exit_lock);
+		d->next = agx_exit_head;
+		agx_exit_head = d;
+		IOLockUnlock(agx_exit_lock);
+	} else {
+		d->next = agx_exit_head;
+		agx_exit_head = d;
+	}
+	__atomic_fetch_add(&agx_exit_pend_bytes, bytes, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&agx_exit_pend_bos, n, __ATOMIC_RELAXED);
+	agx_exit_arm();
+}
+
+static void
+agx_exit_drain(thread_call_param_t, thread_call_param_t)
+{
+	AgxExitDefer *ready = NULL;
+	AgxExitDefer **at;
+	uint8_t more = 0u;
+
+	if (agx_exit_lock != NULL) {
+		IOLockLock(agx_exit_lock);
+	}
+	at = &agx_exit_head;
+	while (*at != NULL) {
+		AgxExitDefer *d = *at;
+		const uint8_t idle = (d->last == 0 || d->gpu == NULL || d->gpu->done(d->last)) ? 1u : 0u;
+		if (!idle) {
+			more = 1u;
+			at = &d->next;
+			continue;
+		}
+		*at = d->next;
+		d->next = ready;
+		ready = d;
+	}
+	if (agx_exit_lock != NULL) {
+		IOLockUnlock(agx_exit_lock);
+	}
+	while (ready != NULL) {
+		AgxExitDefer *d = ready;
+		ready = d->next;
+		if (d->gpu != NULL) {
+			for (uint32_t i = 0; i < d->n; i++) {
+				if (d->bos[i].iova != 0) {
+					(void)d->gpu->unmap(d->space, d->bos[i].iova, d->bos[i].bytes);
+					d->bos[i].iova = 0;
+				}
+			}
+			d->gpu->space_destroy(d->space);
+		}
+		for (uint32_t i = 0; i < d->n; i++) {
+			(void)agx_free_wired_bo(d->bos[i].memory, d->bos[i].view, d->bos[i].hold,
+			    d->bos[i].bytes, !d->bos[i].imported, d->bos[i].cc);
+		}
+		__atomic_fetch_sub(&agx_exit_pend_bytes, d->bytes, __ATOMIC_RELAXED);
+		__atomic_fetch_sub(&agx_exit_pend_bos, d->n, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&agx_exit_freed_bytes, d->bytes, __ATOMIC_RELAXED);
+		if (d->bos != NULL) {
+			IODelete(d->bos, AGXBo, d->cap);
+		}
+		IODelete(d, AgxExitDefer, 1);
+	}
+	if (more) {
+		agx_exit_arm();
+	}
 }
 
 /* the connection's end, once (close, or free without one): its GPU state given back, its buffers released, unlisted */
 bool
 AGXDeviceUserClient::shut(void)
 {
+	using namespace opd2515_agx_exit;
 	AGXBo * gone = NULL;
 	uint32_t n = 0, cap = 0;
+	uint8_t act = kExitReleaseIdle;
+	const AGXGpu *gpu = NULL;
+	uint32_t space = 0, last = 0;
+	uint64_t goneBytes = 0;
 
 	IOLockLock(lock_);
 	if (closed_) {
@@ -2288,16 +2448,20 @@ AGXDeviceUserClient::shut(void)
 	}
 	closed_ = true;
 	if (live_) {
-		unmapAll(true);
+		act = unmapAll(true, true);
 		cap = cap_;
+		gpu = gpu_;
+		space = space_;
+		last = last_;
 		gone = cap != 0 ? IONewZero(AGXBo, cap) : NULL;
 		for (uint32_t i = 0; i < cap_; i++) {
 			if (bos_[i].handle != 0 && bos_[i].memory != NULL && gone != NULL) {
-				if (bos_[i].imported) {     /* T7.2: wiring leaves the tally as the slot moves out to be released */
+				if (bos_[i].imported) {
 					imp_bytes_ -= bos_[i].bytes;
 				} else {
 					own_bytes_ -= bos_[i].bytes;
 				}
+				goneBytes += bos_[i].bytes;
 				gone[n++] = bos_[i];
 			}
 			if (gone != NULL) {
@@ -2305,13 +2469,20 @@ AGXDeviceUserClient::shut(void)
 			}
 		}
 		count_ = 0;
+		own_bytes_ = 0;
+		imp_bytes_ = 0;
 	}
 	IOLockUnlock(lock_);
-	for (uint32_t i = 0; i < n; i++) {
-		(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
-	}
-	if (gone != NULL) {
-		IODelete(gone, AGXBo, cap);
+	if (act == kExitDeferPending && n != 0) {
+		agx_exit_push(gpu, space, last, gone, n, cap, goneBytes);
+		gone = NULL;
+	} else {
+		for (uint32_t i = 0; i < n; i++) {
+			(void)releaseBo(gone[i].memory, gone[i].view, gone[i].hold, gone[i].bytes, !gone[i].imported, gone[i].cc);
+		}
+		if (gone != NULL) {
+			IODelete(gone, AGXBo, cap);
+		}
 	}
 	if (live_) {
 		IOLockLock(agx_clients_lock);
@@ -5201,5 +5372,36 @@ extern "C" uint32_t opd2515_gpu_recovery_tests(void) { return gRec.tests; }
 extern "C" uint32_t opd2515_gpu_recovery_holds(void) { return gRec.holds; }
 extern "C" uint32_t opd2515_gpu_recovery_smmu_punish(void) { return gRec.smmuPunish; }
 extern "C" uint32_t opd2515_gpu_recovery_lost(void) { return gRec.lost ? 1u : 0u; }
+
+extern "C" uint32_t
+opd2515_gpu_exit_reclaim_enabled(void)
+{
+	return __atomic_load_n(&agx_exit_reclaim, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int
+opd2515_gpu_exit_reclaim_set_enabled(uint32_t on)
+{
+	__atomic_store_n(&agx_exit_reclaim, on ? 1u : 0u, __ATOMIC_RELEASE);
+	return 0;
+}
+
+extern "C" uint64_t
+opd2515_gpu_exit_reclaim_pend_bytes(void)
+{
+	return __atomic_load_n(&agx_exit_pend_bytes, __ATOMIC_RELAXED);
+}
+
+extern "C" uint32_t
+opd2515_gpu_exit_reclaim_pend_bos(void)
+{
+	return __atomic_load_n(&agx_exit_pend_bos, __ATOMIC_RELAXED);
+}
+
+extern "C" uint64_t
+opd2515_gpu_exit_reclaim_freed_bytes(void)
+{
+	return __atomic_load_n(&agx_exit_freed_bytes, __ATOMIC_RELAXED);
+}
 
 #endif /* XNU_TARGET_OS_OSX */
