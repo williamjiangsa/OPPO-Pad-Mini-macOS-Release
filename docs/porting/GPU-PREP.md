@@ -39,7 +39,7 @@
 
 | 落点 | 证据 |
 |------|------|
-| `METAL2VULKON_LAZY_STAGING` | `NativeAdrenoMetalPlugin.mm:451-452` boot-arg `m2v-lazy-staging=0` 关闭；默认 **开启** lazy staging |
+| `METAL2VULKAN_LAZY_STAGING` | `NativeAdrenoMetalPlugin.mm:451-452` boot-arg `m2v-lazy-staging=0` 关闭；默认 **开启** lazy staging |
 | 补丁逻辑 | `bridge/patches/0012-runtime-m6-wired-memory-reclaim.patch`：`lazy_staging_allowed_value`、`make_staging_region` 首次上传串行化 |
 | 描述符池 / slab | `0014-runtime-m65-compact-descriptor-pool-and-slabs.patch`：缩小 Private 预留、compact pool |
 
