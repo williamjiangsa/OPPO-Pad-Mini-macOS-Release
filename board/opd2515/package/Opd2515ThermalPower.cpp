@@ -515,6 +515,10 @@ struct Stage7GovState {
     volatile uint32_t bgCapActive;      // atomic snapshot of bgCapSt.active for serial status
     volatile uint32_t bgCapTicks;       // atomic snapshot of bgCapSt.capTicks
     volatile uint32_t lastQosMask[kScmiMaxDomains];
+    volatile uint32_t idleBackoffOn;      // Hot-Toggle: 0=OFF (default, 12 ms DVFS), 1=idle DVFS skip
+    volatile uint32_t idleBackoffActive;  // 1 = last tick classified desktop-idle
+    volatile uint32_t forceDvfs;          // 1 = input wake demands an immediate DVFS tick
+    volatile uint64_t nextDvfsMs;         // earliest nowMs() for the next idle DVFS decision
     int32_t           lastIopmWarn;
 
     ThermalDomainCap       tcap[kScmiMaxDomains];
@@ -823,7 +827,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
 }
 
 __attribute__((noinline))
-static uint32_t govTickBgCap(bool uiActive) {
+static uint32_t govTickBgCap(bool uiActive, uint32_t dtMs) {
     const uint32_t q0 = opd2515_cluster_qos_mask(0);
     const uint32_t q1 = opd2515_cluster_qos_mask(1);
     __atomic_store_n(&gGov.lastQosMask[0], q0, __ATOMIC_RELEASE);
@@ -832,7 +836,7 @@ static uint32_t govTickBgCap(bool uiActive) {
     cfg.capKhz         = __atomic_load_n(&gGov.bgCapKhz, __ATOMIC_ACQUIRE);
     cfg.includeUtility = (__atomic_load_n(&gGov.bgCapIncludeUt, __ATOMIC_ACQUIRE) != 0u);
     const bool enabled = (__atomic_load_n(&gGov.bgCapOn, __ATOMIC_ACQUIRE) != 0u);
-    const uint32_t capKhz = bgCapStep(cfg, gGov.bgCapSt, q0, enabled, uiActive);
+    const uint32_t capKhz = bgCapStep(cfg, gGov.bgCapSt, q0, enabled, uiActive, dtMs);
     __atomic_store_n(&gGov.bgCapActive, gGov.bgCapSt.active ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.bgCapTicks, gGov.bgCapSt.capTicks, __ATOMIC_RELEASE);
     return capKhz;
@@ -994,6 +998,29 @@ static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t
     psciSystemOff();
 }
 
+// Hot-Toggle idle DVFS skip. Wait stays 12 ms whenever thermGovOn so TSENS/tcap/stepDie
+// keep their 8x12 ms = 96 ms windows. Only cpuGovStep/scmiFastSet is deferred to ~80 ms.
+static constexpr uint32_t kGovIdleBackoffMs = 80u;
+static constexpr int32_t  kGovIdleCoolMarginDeciC = 100; // 10 C below dieSoft
+
+__attribute__((noinline))
+static bool govDesktopIdle(uint64_t nowAbs, bool screenOff, bool inputActive, bool fastSwapActive,
+                           int32_t dieDeciC, int32_t dieSoftDeciC, bool bgCapChanged) {
+    if (bgCapChanged) return false;
+    if (dieDeciC <= kTsensInvalidDeciC) return false;
+    if (dieDeciC + kGovIdleCoolMarginDeciC >= dieSoftDeciC) return false;
+    if (inputActive || fastSwapActive) return false;
+    // swap_abs updates on every accepted swap, including 120 Hz vsync on an idle
+    // desktop, so it is not an activity bit. fast_swap_abs is the high-cadence
+    // UI signal (>= ~55 Hz streak). A stalled compositor (no swap for 250 ms)
+    // is extra-quiet and still idle.
+    const uint64_t swapAbs = __atomic_load_n(&opd2515_ui_swap_abs, __ATOMIC_ACQUIRE);
+    if (!screenOff && swapAbs != 0ULL && absDeltaMs(nowAbs, swapAbs) >= 250ULL) {
+        return true;
+    }
+    return true;
+}
+
 __attribute__((noinline))
 static void govTickOnce() {
     const uint64_t nowAbs = mach_absolute_time();
@@ -1001,6 +1028,13 @@ static void govTickOnce() {
     gGov.lastAbs = nowAbs;
     const uint64_t ms = nowMs();
     gGov.ticks++;
+    uint32_t dtMs = kCpuGovTickMs;
+    if (gGov.ticks > 1u) {
+        uint64_t spanNs = 0;
+        absolutetime_to_nanoseconds(spanAbs, &spanNs);
+        const uint64_t dms = spanNs / 1000000ULL;
+        if (dms > 0ULL && dms < 1000ULL) dtMs = static_cast<uint32_t>(dms);
+    }
 
     // 1. Sample per-CPU busy (per-mille) via recount_processor_usage helper: cpu0..5 -> dom0, cpu6..7 -> dom1
     uint32_t busiest[kScmiMaxDomains] = { 0u, 0u };
@@ -1155,7 +1189,30 @@ static void govTickOnce() {
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
 
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
-        const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
+        const bool backoffOn = (__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u);
+        const bool prevBgCap = backoffOn && (__atomic_load_n(&gGov.bgCapActive, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t bgCapPerfKhz = govTickBgCap(uiActive, dtMs);
+        bool doDvfs = true;
+        if (backoffOn) {
+            const bool bgCapChanged = prevBgCap != gGov.bgCapSt.active;
+            const bool desktopIdle = govDesktopIdle(nowAbs, off, inputActive, fastSwapActive,
+                                                    ts.overallMaxDeciC, pol.dieSoftDeciC, bgCapChanged);
+            const uint32_t forceDvfs = __atomic_exchange_n(&gGov.forceDvfs, 0u, __ATOMIC_ACQ_REL);
+            if (desktopIdle && forceDvfs == 0u) {
+                const uint64_t due = __atomic_load_n(&gGov.nextDvfsMs, __ATOMIC_ACQUIRE);
+                if (due != 0ULL && ms < due) doDvfs = false;
+            }
+            __atomic_store_n(&gGov.idleBackoffActive, desktopIdle ? 1u : 0u, __ATOMIC_RELEASE);
+            if (doDvfs) {
+                __atomic_store_n(&gGov.nextDvfsMs,
+                                 desktopIdle ? (ms + static_cast<uint64_t>(kGovIdleBackoffMs)) : 0ULL,
+                                 __ATOMIC_RELEASE);
+            }
+            if (!doDvfs) {
+                govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive);
+                return;
+            }
+        }
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             uint32_t effShellCap = shellCapIdx[d];
             if (d == 0u && bgCapPerfKhz > 0u) {
@@ -1202,6 +1259,10 @@ static volatile uint32_t gGovInShortSleep = 0u;
 static volatile uint64_t gGovLastInputWakeAbs = 0ULL;
 
 extern "C" void opd2515_gov_wake_on_input(uint64_t nowAbs) {
+    if (__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gGov.forceDvfs, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+    }
     if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGovInShortSleep, __ATOMIC_ACQUIRE) == 0u) {
@@ -1224,10 +1285,24 @@ static void govThreadMain(void *, wait_result_t) {
         if (opd2515_lpm_is_sleeping()) {
             IOSleep(250u);
         } else {
+            // Thermal sampling stays 12 ms (tcap hist / stepDie 96 ms windows). When
+            // idle-backoff is ON and thermGov is OFF, the wait may stretch to 80 ms
+            // because there is no predictive ceiling to feed. Input still thread_wakeup.
+            uint32_t waitMs = kCpuGovTickMs;
+            if (__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&gGov.idleBackoffActive, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) == 0u) {
+                waitMs = kGovIdleBackoffMs;
+            }
             __atomic_store_n(&gGovInShortSleep, 1u, __ATOMIC_RELEASE);
-            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, 12u, NSEC_PER_MSEC);
-            thread_block(THREAD_CONTINUE_NULL);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gGovWakeEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
+            const wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
+            if (wr == THREAD_AWAKENED &&
+                __atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE) != 0u) {
+                __atomic_store_n(&gGov.forceDvfs, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+            }
         }
         if (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) == 0u) break;
         govTickOnce();
@@ -1407,10 +1482,13 @@ static void dumpFreq(bool showTable, bool showFc) {
     const uint32_t primeMhz = (gScmi.dom[1].curKhz + 500u) / 1000u;
     sm8845_usbcon_printf(
         "\r\n[freq] cpu_perf_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) cpu_prime_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) "
-        "gov=%u turbo=%u busy=%u%%/%u%%\r\n",
+        "gov=%u turbo=%u busy=%u%%/%u%% idle_backoff=%u(active=%u,period=%ums)\r\n",
         perfMhz,  gScmi.dom[0].curLevel, gScmi.dom[0].minLimit, gScmi.dom[0].maxLimit, gScmi.dom[0].attr.sustainedKhz / 1000u,
         primeMhz, gScmi.dom[1].curLevel, gScmi.dom[1].minLimit, gScmi.dom[1].maxLimit, gScmi.dom[1].attr.sustainedKhz / 1000u,
-        gGov.freqGovOn, gGov.turboOn, gGov.lastBusyPm[0] / 10u, gGov.lastBusyPm[1] / 10u);
+        gGov.freqGovOn, gGov.turboOn, gGov.lastBusyPm[0] / 10u, gGov.lastBusyPm[1] / 10u,
+        __atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gGov.idleBackoffActive, __ATOMIC_ACQUIRE),
+        kGovIdleBackoffMs);
 
     if (showTable) {
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
@@ -2212,6 +2290,24 @@ static int parseStage7Cmd(const char *line) {
                              gGov.cfg[0].nonTouchMaxUpStep);
         return 1;
     }
+    if (strncmp(line, "freq idle", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) {
+        const char *p = line + 9;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            __atomic_store_n(&gGov.idleBackoffOn, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&gGov.idleBackoffOn, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.idleBackoffActive, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.forceDvfs, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf(
+            "\r\n[freq] idle_backoff=%u(active=%u,period=%ums,default_off) sysctl=kern.opd2515.gov_idle_backoff\r\n",
+            __atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gGov.idleBackoffActive, __ATOMIC_ACQUIRE),
+            kGovIdleBackoffMs);
+        return 1;
+    }
     if (strncmp(line, "freq bgcap", 10) == 0 && (line[10] == '\0' || line[10] == ' ')) {
         const char *p = line + 10;
         while (*p == ' ') p++;
@@ -2267,6 +2363,20 @@ static int parseStage7Cmd(const char *line) {
 // (`regChild(..., kRwIntRoot)` -> kern.opd2515.lpm). Does not touch
 // govThreadMain / govTickOnce thermal or frequency math.
 // ----------------------------------------------------------------------------
+static int sysctlGovIdleBackoff(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(__atomic_load_n(&gGov.idleBackoffOn, __ATOMIC_ACQUIRE));
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gGov.idleBackoffOn, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    if (val == 0) {
+        __atomic_store_n(&gGov.idleBackoffActive, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.forceDvfs, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.nextDvfsMs, 0ULL, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
 static int sysctlLpm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(__atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE));
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -2449,6 +2559,11 @@ extern "C" void opd2515_thermal_get_cpu_opp_hist(
 extern "C" int opd2515_thermal_sysctl_lpm(struct sysctl_oid *oid, void *arg1, int arg2,
                                          struct sysctl_req *req) {
     return sysctlLpm(oid, arg1, arg2, req);
+}
+
+extern "C" int opd2515_thermal_sysctl_gov_idle_backoff(struct sysctl_oid *oid, void *arg1, int arg2,
+                                                      struct sysctl_req *req) {
+    return sysctlGovIdleBackoff(oid, arg1, arg2, req);
 }
 
 extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {

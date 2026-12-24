@@ -52,6 +52,8 @@ void     opd2515_thermal_get_cpu_opp_hist(uint8_t count[OPD_CPU_OPP_DOMAINS],
                                           uint64_t ms[OPD_CPU_OPP_DOMAINS][OPD_CPU_OPP_LEVELS]);
 int      opd2515_thermal_sysctl_lpm(struct sysctl_oid *oid, void *arg1, int arg2,
                                    struct sysctl_req *req);
+int      opd2515_thermal_sysctl_gov_idle_backoff(struct sysctl_oid *oid, void *arg1, int arg2,
+                                                struct sysctl_req *req);
 uint32_t opd2515_ddr_get_auto(void);
 int      opd2515_ddr_set_auto(uint32_t on);
 uint32_t opd2515_psci_idle_get_mode(void);
@@ -156,6 +158,7 @@ static struct sysctl_oid       gOidHallEnable = {};
 static struct sysctl_oid       gOidFbPerf = {};
 static struct sysctl_oid       gOidThermalProfile = {};
 static struct sysctl_oid       gOidLpm = {};
+static struct sysctl_oid       gOidGovIdleBackoff = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidUsbOtg = {};
@@ -1008,6 +1011,7 @@ static void registerSysctls() {
     regChild(&gOidFbPerf,      "fb_perf",      kRwInt,    sysctlFbPerf,      "I", "120Hz frame pacing sampler (0=off, 1=light, 2=full)");
     regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidLpm,         "lpm",          kRwIntRoot, opd2515_thermal_sysctl_lpm, "I", "macOS Low Power Mode bridge (0=restore user profile, 1=Balanced)");
+    regChild(&gOidGovIdleBackoff, "gov_idle_backoff", kRwIntRoot, opd2515_thermal_sysctl_gov_idle_backoff, "I", "Governor idle DVFS backoff (0=OFF 12ms, 1=ON skip DVFS ~80ms when desktop idle; default OFF)");
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
