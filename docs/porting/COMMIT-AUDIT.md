@@ -79,6 +79,8 @@ GitHub 状态是 2026-12-24 只读抓取。工人 A 复核时请再打一次实�
 2. 这 145 条里 **没有** cherry-pick 本仓 #81/#89/#57 或 UniXNU #413/#428 → 社区 PR 移植 = 0。电源线是对照一加 v0.14.1 **重写骨架**。
 3. GitHub #100 关闭词与本地 `origin/main@2cae5f8` **对不上**（本 clone 无 `c968677`）。pipe2 是否已在更新后的远端 main，必须由 A 再 fetch 核实，不能从这 145 条推断「已移植」。
 
+PWR-01 已按 PR `.diff` 全文做技术审计（四档结论 + AHIT 1 ms vs 10 ms + s2idle 基底选择）：见 [`docs/porting/PWR-01-PR-AUDIT.md`](PWR-01-PR-AUDIT.md)。
+
 ---
 
 ## 4. 按子系统的三列清单
