@@ -169,6 +169,97 @@ static void testOffGatesBeforeDrainOnUngatesLast() {
     CHECK(hwGateWaitTick(m, 0u) == 1);
 }
 
+// PWR-02 AH8 vectors migrated from docs/porting/PWR-02-REPORT.md §4.
+// Expectations derive from JESD223E 5.2.6, the 0007-silicon CAP dump
+// kJedecCapOpd2515=0xd5c7031f, and PR #89 semantics -- NOT from this package's output.
+static void testAh8IdleAhitContract() {
+    CHECK(kAh8IdleMs == 10u);
+    CHECK(kAh8IdleAhit == 0x0c0au);               // scale=011b(1ms)<<10 | timer=10
+    CHECK(ahitEncodeMs(kAh8IdleMs) == kAh8IdleAhit);
+    CHECK(ahitDecodeMs(kAh8IdleAhit) == kAh8IdleMs); // round-trips as 10 ms
+    CHECK(kCapAutoh8 == (1u << 23));
+    CHECK((kJedecCapOpd2515 & kCapAutoh8) != 0u); // 0007 silicon really has AUTOH8
+    CHECK(kAh8DbrBeforeTimeoutMs == 500u);         // in sync with 0047 UFS_AH8_DBR_BEFORE_US
+    CHECK(kAh8DbrAfterTimeoutMs == 10u);           // in sync with 0047 UFS_AH8_DBR_AFTER_US
+}
+
+static void testAh8ValidateEncodeVectors() {
+    uint32_t reg = 0xdeadbeefu;
+    CHECK(ufsAh8ValidateAndEncode(kJedecCapOpd2515, 1u, 10u, &reg) == kAh8Ok);
+    CHECK(reg == 0x0c0au);
+    reg = 0xdeadbeefu;
+    CHECK(ufsAh8ValidateAndEncode(0xffffffffu, 1u, 10u, &reg) == kAh8BusFault);   // all-ones CAP
+    CHECK(ufsAh8ValidateAndEncode(kJedecCapOpd2515, 0xffffffffu, 10u, &reg) == kAh8BusFault); // HCLKDIV fault
+    CHECK(ufsAh8ValidateAndEncode(0u, 1u, 10u, &reg) == kAh8NoAutoh8);            // enable w/o AUTOH8
+    CHECK(ufsAh8ValidateAndEncode(kJedecCapOpd2515, 0u, 10u, &reg) == kAh8Unclocked); // HCLKDIV[15:0]==0
+    CHECK(ufsAh8ValidateAndEncode(kJedecCapOpd2515, 1u, 1024u, &reg) == kAh8MsRange); // rejected, not saturated
+    CHECK(ufsAh8ValidateAndEncode(kJedecCapOpd2515, 1u, 10u, nullptr) == kAh8BadPtr);
+    // Disable always forces AHIT=0 and needs no AUTOH8 (s2idle can always tear AH8 down).
+    reg = 0xbeefbeefu;
+    CHECK(ufsAh8ValidateAndEncode(kJedecCapOpd2515, 1u, 0u, &reg) == kAh8Ok);
+    CHECK(reg == 0u);
+    CHECK(ufsAh8ValidateAndEncode(0u, 1u, 0u, &reg) == kAh8Ok);
+    CHECK(reg == 0u);
+}
+
+static void testAh8WouldAcceptVectors() {
+    CHECK(ufsAh8WouldAccept(kJedecCapOpd2515, 1u, 10u) == true);
+    CHECK(ufsAh8WouldAccept(kJedecCapOpd2515, 1u, 0u) == true);
+    CHECK(ufsAh8WouldAccept(kJedecCapOpd2515, 0u, 10u) == false);  // unclocked
+    CHECK(ufsAh8WouldAccept(0xffffffffu, 1u, 10u) == false);       // bus fault
+    CHECK(ufsAh8WouldAccept(kJedecCapOpd2515, 1u, 1024u) == false);// > 10 bits
+    CHECK(ufsAh8WouldAccept(0u, 1u, 0u) == true);                  // disable needs no AUTOH8
+    CHECK(ufsAh8WouldAccept(0u, 1u, 10u) == false);                // enable needs AUTOH8
+}
+
+static void testAh8MsForHwNeverDoubleArm() {
+    Ah8Want w;
+    w.wantMs = 10u; w.s2idleHold = 0u;
+    CHECK(ah8MsForHw(w) == 10u);            // connected-idle keeps 10 ms
+    w.s2idleHold = 1u;
+    CHECK(ah8MsForHw(w) == 0u);             // s2idle hold forces AHIT=0 (never both armed)
+    Ah8Want off;
+    off.wantMs = 0u; off.s2idleHold = 0u;
+    CHECK(ah8MsForHw(off) == 0u);           // Hot-Toggle default OFF
+    uint32_t reg = 0xffffffffu;
+    CHECK(ufsAh8ValidateAndEncode(kJedecCapOpd2515, 1u, ah8MsForHw(w), &reg) == kAh8Ok);
+    CHECK(reg == 0u);                       // hold path yields AHIT=0 downstream
+}
+
+static void testAh8DbrBeforeTimeoutDoesNotWrite() {
+    Ah8Prog p;
+    ah8ProgInit(p);
+    CHECK(p.busy == 0u && p.fail == 0u && p.ahitWritten == 0u);
+    CHECK(ah8WaitBeforeTick(p, 1u, 0u, 1u, 50u) == 0);   // inflight -> still waiting
+    CHECK(p.waitMs == 50u && p.fail == 0u && p.busy == 1u);
+    ah8ProgInit(p);
+    CHECK(ah8WaitBeforeTick(p, 0u, 0u, 0u, 10u) == 0);   // UIC not ready -> never write
+    ah8ProgInit(p);
+    CHECK(ah8WaitBeforeTick(p, 0u, 0u, 1u, 10u) == 1);   // idle: ready, waitMs reset
+    CHECK(p.waitMs == 0u);
+    ah8ProgInit(p);
+    int ticks = 0, r = 0;
+    while (r == 0 && ticks < 16) { r = ah8WaitBeforeTick(p, 1u, 0u, 1u, 100u); ++ticks; }
+    CHECK(r == -1 && ticks == 5);          // 500 ms / 100 ms = 5 ticks to timeout
+    CHECK(p.fail == 1u && p.busy == 0u);
+    CHECK(p.ahitWritten == 0u);            // before-timeout: AHIT must NOT be written
+}
+
+static void testAh8DbrAfterWriteWarnsNotRollback() {
+    Ah8Prog p;
+    ah8ProgInit(p);
+    ah8MarkWritten(p, kAh8IdleAhit);
+    CHECK(p.ahitWritten == 0x0c0au && p.waitMs == 0u);
+    CHECK(ah8WaitAfterTick(p, 0u, 5u) == 1);   // DBR clear -> done
+    CHECK(p.busy == 0u && p.afterWarn == 0u);
+    ah8ProgInit(p);
+    ah8MarkWritten(p, kAh8IdleAhit);
+    CHECK(ah8WaitAfterTick(p, 1u, 5u) == 0);   // still set, waitMs 5 < 10
+    CHECK(ah8WaitAfterTick(p, 1u, 5u) == 2);   // waitMs 10 >= 10 -> warn
+    CHECK(p.afterWarn == 1u && p.busy == 0u);
+    CHECK(p.ahitWritten == 0x0c0au);           // AHIT left as-is, NOT rolled back (§4)
+}
+
 int main() {
     testPriorityInvariant();
     testAhitAndUicOpcodes();
@@ -183,6 +274,12 @@ int main() {
     testHwGateTimeoutProceedsNotDrop();
     testHwWaitersAreNotInflight();
     testOffGatesBeforeDrainOnUngatesLast();
-    std::printf("ufs_suspend_host_test: ALL PASS (13/13 suites)\n");
+    testAh8IdleAhitContract();
+    testAh8ValidateEncodeVectors();
+    testAh8WouldAcceptVectors();
+    testAh8MsForHwNeverDoubleArm();
+    testAh8DbrBeforeTimeoutDoesNotWrite();
+    testAh8DbrAfterWriteWarnsNotRollback();
+    std::printf("ufs_suspend_host_test: ALL PASS (19/19 suites)\n");
     return 0;
 }

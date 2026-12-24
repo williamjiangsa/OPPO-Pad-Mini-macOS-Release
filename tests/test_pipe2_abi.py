@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
-# pr-hygiene: allow -- DEV-01 standalone host regression. Gate-C wiring requires editing scripts/preflight_audit.py
-#   (out of DEV-01 file scope); registered as an intentional orphan so CI hygiene accepts it. See docs/porting/DEV-01-PIPE2.md §4/§6.
+# Registered in Gate C via scripts/preflight_audit.py (test_pipe2_abi). See docs/porting/DEV-01-PIPE2.md §4/§6.
 """DEV-01 Fail-before-Fix regression for the macOS 27.3 ``pipe2`` syscall ABI.
 
 Scope: OPPO #100 / UniXNU #428 / OPPO #74 / OPPO #78.
