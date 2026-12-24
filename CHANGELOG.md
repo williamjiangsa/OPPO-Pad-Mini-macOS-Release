@@ -5,6 +5,26 @@
 
 ---
 
+## [未发布] Unreleased
+
+- **Wi-Fi 空闲退避与链路质量上报**：
+  - **服务循环空闲退避**：在 `radio off` / STA `down` 时将原先约 8 ms 固定轮询改为 200–1000 ms 阶梯退避（消除约 125 次/秒恒定内核唤醒），扫描/连接/AWDL/重新开射频时零延迟打断；串口逃生开关 `s6 wifi pace on|off`；
+  - **802.11 链路质量上报**：接入 `ifnet_set_link_quality`（修复 Link Quality 恒为 off 导致 apsd/iCloud 可能不连接的问题），关联期间每 5 秒刷新信标 RSSI。
+- **电源、低电量模式与调频可观测性**：
+  - **原生低电量模式**：新增 `kern.opd2515.lpm` sysctl 与 `opd-lpmd` LaunchDaemon，低电量与 Balanced 档位自动切换并恢复用户原档位；`OPDTouchControl` 新增高性能 / 均衡 / 低功耗三档选择器；
+  - **CPU 频率驻留直方图**：Telemetry ABI v2（296 字节 v1 前缀向后兼容），`opd-hw-check` 与硬件监视页可读每档 CPU 频率驻留；
+  - **调频器空闲退避（实验性，默认关闭）**：`kern.opd2515.gov_idle_backoff` 与串口 `freq idle on|off`，空闲时 DVFS 节拍由 12 ms 退避至 80 ms，温度采样与 DDR 投票不受影响。
+- **GPU 诊断与连接级内存配额**：
+  - **AGX 诊断补盲区**：`gpu agx` 不再因静默客户端跳过诊断，逐客户端输出 BO 数 / own / import / views / largest 与全局总量，并上报 GPU hang 故意泄漏字节计数；`daily_workload.py diff --strict` 新增 AGX 内存门禁；
+  - **Per-connection own 字节配额**：boot-arg `agx_own_cap_mb`（默认 `0` = 不限制）。
+- **系统服务与 Xcode 模拟器铺路**：
+  - **解禁 `cryptexd`**：内核内置 `deny-exec` 收窄为仅 `/usr/libexec/mobileactivationd`；新装用户在 data seed 自动写入 `launchd` `disabled.plist`，存量用户升级后可一次性执行 `tools/tablet/disable-mobileactivationd.sh`。
+- **构建与文档**：
+  - **Apple 版本锁定**：新增 `pins/apple.lock.toml`，`build_shngroot` / `build-opd2515-drivers` 改走统一 loader 与 `--verify-pins` 自检；
+  - **文档与提交对齐**：`UNIXNU_COMMIT` 在 `setup_build.sh` 与构建文档中对齐 `3af1880`；`README` / `README_EN` 新增「系统服务支持状态」表；`UPGRADE_GUIDE` 补充升级后一次性操作说明。
+
+---
+
 ## [`v0.5.2`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/tag/v0.5.2)（当前最新）
 
 - **系统稳定性与应用兼容性提升**：
