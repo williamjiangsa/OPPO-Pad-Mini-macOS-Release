@@ -64,6 +64,7 @@ STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
+LPM_BRIDGE_HOST_TEST_CPP = ROOT / "tests/lpm_bridge_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 SUSPEND_HOST_TEST_CPP = ROOT / "tests/suspend_host_test.cpp"
 SLEEP_FORENSICS_HOST_TEST_CPP = ROOT / "tests/sleep_forensics_host_test.cpp"
@@ -620,6 +621,7 @@ def gate_c_host_unit_test(
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
+        ("lpm_bridge_host_test", LPM_BRIDGE_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
         ("suspend_host_test", SUSPEND_HOST_TEST_CPP),
         ("sleep_forensics_host_test", SLEEP_FORENSICS_HOST_TEST_CPP),
