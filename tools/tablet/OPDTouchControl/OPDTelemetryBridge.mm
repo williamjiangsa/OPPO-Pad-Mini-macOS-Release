@@ -12,13 +12,88 @@
 #include <mach/processor_info.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/sysctl.h>
 #include <time.h>
+
+// Readable OPP-residency properties live in this TU only (header not in this
+// change-set). Swift UI will not see them until OPDTelemetryBridge.h is updated.
+@interface OPDCoreTelemetrySample ()
+@property (nonatomic, assign) BOOL cpuOppHistAvailable;
+@property (nonatomic, copy) NSArray<NSDictionary *> *cpuOpp;
+@end
 
 @implementation OPDSubsysKv @end
 @implementation OPDSubsysEntry @end
 @implementation OPDCoreTelemetrySample @end
 @implementation OPDTelemetryHistoryPoint @end
+
+// v1 core telemetry ended at the health ledger (296 B). v2 appends the OPP
+// histogram; future versions may grow further — we only copy the prefix we know.
+static constexpr size_t kCoreTelemV1Bytes =
+    offsetof(Opd2515CoreTelemetryV1, cpuLevelCount);
+static constexpr size_t kCoreTelemV2Bytes =
+    offsetof(Opd2515CoreTelemetryV1, cpuResidencyMs) +
+    sizeof(((Opd2515CoreTelemetryV1 *)0)->cpuResidencyMs);
+static constexpr size_t kSysctlBlobCap = 256u * 1024u;
+static_assert(kCoreTelemV1Bytes == 296, "v1 core telemetry prefix is 296 bytes");
+static_assert(kCoreTelemV2Bytes == 1072, "v2 core telemetry size is 1072 bytes");
+
+static void *readSysctlBlob(const char *name, size_t minBytes, size_t fallbackBytes, size_t *outLen) {
+    size_t need = 0;
+    if (sysctlbyname(name, nullptr, &need, nullptr, 0) != 0 || need < minBytes) {
+        need = fallbackBytes;
+    }
+    if (need < minBytes) return nullptr;
+    if (need > kSysctlBlobCap) need = kSysctlBlobCap;
+    void *buf = calloc(1, need);
+    if (!buf) return nullptr;
+    size_t got = need;
+    if (sysctlbyname(name, buf, &got, nullptr, 0) != 0 || got < minBytes) {
+        free(buf);
+        return nullptr;
+    }
+    if (outLen) *outLen = got;
+    return buf;
+}
+
+static bool parseCoreTelemetryPrefix(const void *buf, size_t got, Opd2515CoreTelemetryV1 *out) {
+    if (!buf || !out || got < kCoreTelemV1Bytes) return false;
+    memset(out, 0, sizeof(*out));
+    const auto *hdr = static_cast<const uint32_t *>(buf);
+    const uint32_t abi = hdr[0];
+    const uint32_t declared = hdr[1];
+    if (abi < 1u) return false;
+    if (declared != 0u && declared < kCoreTelemV1Bytes) return false;
+    size_t take = got;
+    if (declared >= kCoreTelemV1Bytes && declared < take) take = declared;
+    if (take > sizeof(*out)) take = sizeof(*out);
+    memcpy(out, buf, take);
+    return true;
+}
+
+static NSArray<NSDictionary *> *cpuOppArrayFromRaw(const Opd2515CoreTelemetryV1 *raw) {
+    NSMutableArray<NSDictionary *> *opp = [NSMutableArray arrayWithCapacity:OPD_CPU_OPP_DOMAINS];
+    for (uint32_t d = 0; d < OPD_CPU_OPP_DOMAINS; ++d) {
+        uint32_t n = raw->cpuLevelCount[d];
+        if (n > OPD_CPU_OPP_LEVELS) n = OPD_CPU_OPP_LEVELS;
+        NSMutableArray<NSNumber *> *khz = [NSMutableArray arrayWithCapacity:n];
+        NSMutableArray<NSNumber *> *ms = [NSMutableArray arrayWithCapacity:n];
+        for (uint32_t i = 0; i < n; ++i) {
+            [khz addObject:@(raw->cpuLevelKhz[d][i])];
+            [ms addObject:@(raw->cpuResidencyMs[d][i])];
+        }
+        [opp addObject:@{
+            @"domain": @(d),
+            @"curLevelIdx": @(raw->cpuCurLevelIdx[d]),
+            @"levelsKhz": khz,
+            @"residencyMs": ms
+        }];
+    }
+    return opp;
+}
 
 static constexpr NSUInteger kMaxHistoryPoints = 900; // 15 min @ 1 Hz (~86 KiB)
 
@@ -297,10 +372,13 @@ static const char *const kTsensNames[49] = {
 
 - (void)sampleNowIncludeSubsystems:(BOOL)includeSubsystems {
     OPDCoreTelemetrySample *s = [[OPDCoreTelemetrySample alloc] init];
+    s.cpuOpp = @[];
+    s.cpuOppHistAvailable = NO;
     Opd2515CoreTelemetryV1 raw = {};
-    size_t sz = sizeof(raw);
-    if (sysctlbyname("kern.opd2515.telemetry", &raw, &sz, NULL, 0) == 0 &&
-        sz == sizeof(raw) && raw.abiVersion == OPD_TELEMETRY_ABI_VERSION) {
+    size_t blobLen = 0;
+    void *blob = readSysctlBlob("kern.opd2515.telemetry", kCoreTelemV1Bytes,
+                                sizeof(Opd2515CoreTelemetryV1), &blobLen);
+    if (blob && parseCoreTelemetryPrefix(blob, blobLen, &raw)) {
         s.kernelAvailable = YES;
         s.uptimeMs = raw.uptimeMs;
         s.flags = raw.flags;
@@ -381,7 +459,24 @@ static const char *const kTsensNames[49] = {
             [cbs addObject:@(raw.smmuCbFsr[i])];
         }
         s.smmuCbFsr = cbs;
+
+        size_t usable = blobLen;
+        if (raw.structSize >= kCoreTelemV1Bytes && (size_t)raw.structSize < usable) {
+            usable = (size_t)raw.structSize;
+        }
+        const bool hasV2 = (usable >= kCoreTelemV2Bytes) &&
+                           (raw.abiVersion >= 2u || raw.structSize >= kCoreTelemV2Bytes);
+        if (hasV2) {
+            s.cpuOppHistAvailable = YES;
+            s.cpuOpp = cpuOppArrayFromRaw(&raw);
+        }
+        free(blob);
+        blob = nullptr;
     } else {
+        if (blob) {
+            free(blob);
+            blob = nullptr;
+        }
         s.kernelAvailable = NO;
         s.dpuRefreshHz = 120;
         s.alsLux = -1;
@@ -408,14 +503,23 @@ static const char *const kTsensNames[49] = {
     s.totalIpsCount = _cachedTotalIps;
 
     if (includeSubsystems && s.kernelAvailable) {
-        Opd2515SubsysSnapshotV1 *snap = (Opd2515SubsysSnapshotV1 *)calloc(1, sizeof(Opd2515SubsysSnapshotV1));
-        if (snap) {
-            size_t ssz = sizeof(*snap);
-            if (sysctlbyname("kern.opd2515.subsystems", snap, &ssz, NULL, 0) == 0 &&
-                ssz == sizeof(*snap) && snap->abiVersion == OPD_TELEMETRY_ABI_VERSION) {
-                NSMutableArray<OPDSubsysEntry *> *list = [NSMutableArray arrayWithCapacity:snap->count];
-                for (uint32_t i = 0; i < snap->count && i < OPD_SUBSYS_MAX_SLOTS; ++i) {
-                    const Opd2515SubsysEntryV1 *e = &snap->entries[i];
+        const size_t kSnapHdr = offsetof(Opd2515SubsysSnapshotV1, entries);
+        size_t ssz = 0;
+        void *sblob = readSysctlBlob("kern.opd2515.subsystems", kSnapHdr,
+                                     sizeof(Opd2515SubsysSnapshotV1), &ssz);
+        if (sblob) {
+            uint32_t abi = 0, count = 0;
+            memcpy(&abi, sblob, sizeof(abi));
+            memcpy(&count,
+                   static_cast<const uint8_t *>(sblob) + offsetof(Opd2515SubsysSnapshotV1, count),
+                   sizeof(count));
+            if (abi >= 1u && ssz >= kSnapHdr) {
+                NSMutableArray<OPDSubsysEntry *> *list = [NSMutableArray arrayWithCapacity:count];
+                for (uint32_t i = 0; i < count && i < OPD_SUBSYS_MAX_SLOTS; ++i) {
+                    const size_t entOff = kSnapHdr + (size_t)i * sizeof(Opd2515SubsysEntryV1);
+                    if (ssz < entOff + sizeof(Opd2515SubsysEntryV1)) break;
+                    const auto *e = reinterpret_cast<const Opd2515SubsysEntryV1 *>(
+                        static_cast<const uint8_t *>(sblob) + entOff);
                     OPDSubsysEntry *obj = [[OPDSubsysEntry alloc] init];
                     obj.subsysId = [NSString stringWithUTF8String:e->id] ?: @"";
                     obj.name = [NSString stringWithUTF8String:e->name] ?: @"";
@@ -438,7 +542,7 @@ static const char *const kTsensNames[49] = {
                 }
                 _latestSubsystems = list;
             }
-            free(snap);
+            free(sblob);
         }
     }
 
@@ -744,7 +848,9 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
             @"chgLimitOn": @(s.chgLimitOn),
             @"chgLimitPct": @(s.chgLimitPct),
             @"smmuErrCount": @(s.smmuErrCount),
-            @"subsysFaultMask": [NSString stringWithFormat:@"0x%x", s.subsysFaultMask]
+            @"subsysFaultMask": [NSString stringWithFormat:@"0x%x", s.subsysFaultMask],
+            @"cpuOppHistAvailable": @(s.cpuOppHistAvailable),
+            @"cpuOpp": s.cpuOpp ?: @[]
         },
         @"smmu": smmuList,
         @"subsystems": subList,
@@ -771,9 +877,16 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
                      s.cpuPerfMhz, s.cpuPrimeMhz, s.tsensMaxC];
     [md appendFormat:@"- **GPU**: `%u MHz` (busy `%u%%`, IFPC `%u%%`) | **Display**: `%u Hz`, `%.1f fps`, `P99 %.2f ms`\n",
                      s.gpuMhz, s.gpuBusyPct, s.gpuIfpcPct, s.dpuRefreshHz, s.fps, s.frameP99Ms];
-    [md appendFormat:@"- **Battery**: `%u%%`, `%d mW`, `%d mV`, `%d mA`, limit `%s (%u%%)`\n\n",
+    [md appendFormat:@"- **Battery**: `%u%%`, `%d mW`, `%d mV`, `%d mA`, limit `%s (%u%%)`\n",
                      s.socPct, s.powerMw, s.vbatMv, s.ibatMa, s.chgLimitOn ? "ON" : "OFF", s.chgLimitPct];
-    [md appendString:@"## 子系统状态\n\n| ID | 名称 | 状态 | SMMU | 摘要 |\n|---|---|---|---|---|\n"];
+    if (s.cpuOppHistAvailable && s.cpuOpp.count > 0) {
+        [md appendString:@"- **CPU OPP residency**:\n"];
+        for (NSDictionary *d in s.cpuOpp) {
+            [md appendFormat:@"  - domain `%@` idx `%@` khz `%@` ms `%@`\n",
+                             d[@"domain"], d[@"curLevelIdx"], d[@"levelsKhz"], d[@"residencyMs"]];
+        }
+    }
+    [md appendString:@"\n## 子系统状态\n\n| ID | 名称 | 状态 | SMMU | 摘要 |\n|---|---|---|---|---|\n"];
     static const char *const kH[] = { "OK", "WARN", "FAULT", "SLEEP", "OFF" };
     for (OPDSubsysEntry *e in _latestSubsystems) {
         NSString *hn = (e.health < 5) ? [NSString stringWithUTF8String:kH[e.health]] : @"?";
