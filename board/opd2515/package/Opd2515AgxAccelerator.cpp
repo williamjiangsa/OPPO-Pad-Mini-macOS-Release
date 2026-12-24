@@ -1417,7 +1417,7 @@ class AGXDeviceUserClient : public IOUserClient
 	IOLock * lock_;
 	const AGXGpu * gpu_;            /* NULL: no GPU (the skeleton) */
 	uint32_t space_;
-	bool live_, closed_, stopped_;
+	bool live_, closed_, stopped_, keptMapped_;
 	AGXBo * bos_;
 	uint32_t cap_, count_;          /* slots, live objects; a CPU-map token is a slot's index + 1 */
 	/*
@@ -2290,6 +2290,38 @@ AGXDeviceUserClient::unmapAll(bool wait, bool closing)
 	using namespace opd2515_agx_exit;
 
 	if (stopped_ || gpu_ == NULL) {
+		/*
+		 * A recovery stop() kept this connection's buffers mapped with its fence live (kExitKeepMapped). A later
+		 * close must not report them idle: shut() would hand the still-mapped, possibly in-use pages straight to
+		 * releaseBo(). Re-check the fence; only a retired fence makes the idle release safe.
+		 */
+		if (keptMapped_ && gpu_ != NULL && closing) {
+			keptMapped_ = false;
+			if (last_ == 0 || gpu_->done(last_)) {
+				return kExitReleaseIdle;
+			}
+			if (opd2515_gpu_exit_reclaim_enabled()) {
+				return kExitDeferPending;
+			}
+			IOLog("agx: %s: fence %u still live at close after keep-mapped stop: its buffers are kept (legacy leak)\n",
+			    name_, last_);
+			uint64_t kept = 0;
+			uint32_t keptBos = 0;
+			for (uint32_t i = 0; i < cap_; i++) {
+				if ((bos_[i].handle != 0 || bos_[i].memory != NULL) && bos_[i].bytes != 0) {
+					kept += bos_[i].bytes;
+					keptBos++;
+				}
+				bos_[i].memory = NULL;
+				bos_[i].view = NULL;
+				bos_[i].hold = NULL;
+				bos_[i].handle = 0;
+			}
+			__atomic_fetch_add(&agx_leak_bytes, kept, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&agx_leak_bos, keptBos, __ATOMIC_RELAXED);
+			count_ = 0;
+			return kExitLeakLegacy;
+		}
 		return kExitReleaseIdle;
 	}
 	if (made_ != 0 || submits_ != 0) {
@@ -2310,6 +2342,9 @@ AGXDeviceUserClient::unmapAll(bool wait, bool closing)
 	if (act == kExitKeepMapped || act == kExitDeferPending) {
 		IOLog("agx: %s: fence %u live: %s (no in-use release, leak+=0)\n", name_, last_,
 		    act == kExitDeferPending ? "exit-reclaim defer" : "recovery keep-mapped");
+		if (act == kExitKeepMapped) {
+			keptMapped_ = true;
+		}
 		stopped_ = true;
 		return act;
 	}
@@ -2452,10 +2487,21 @@ agx_exit_drain(thread_call_param_t, thread_call_param_t)
 	while (ready != NULL) {
 		AgxExitDefer *d = ready;
 		ready = d->next;
+		uint64_t kept = 0;
+
 		if (d->gpu != NULL) {
 			for (uint32_t i = 0; i < d->n; i++) {
 				if (d->bos[i].iova != 0) {
-					(void)d->gpu->unmap(d->space, d->bos[i].iova, d->bos[i].bytes);
+					/* Same contract as unmapAll: a failed unmap with tlbkeep means the TLB may still translate
+					 * to these pages — keep them wired (T7.1 leak) instead of freeing them under the GPU. */
+					if (d->gpu->unmap(d->space, d->bos[i].iova, d->bos[i].bytes) != 0 && opd2515_gpu_tlbkeep()) {
+						__atomic_fetch_add(&agx_leak_bytes, d->bos[i].bytes, __ATOMIC_RELAXED);
+						__atomic_fetch_add(&agx_leak_bos, 1u, __ATOMIC_RELAXED);
+						kept += d->bos[i].bytes;
+						d->bos[i].memory = NULL;
+						d->bos[i].view = NULL;
+						d->bos[i].hold = NULL;
+					}
 					d->bos[i].iova = 0;
 				}
 			}
@@ -2467,7 +2513,7 @@ agx_exit_drain(thread_call_param_t, thread_call_param_t)
 		}
 		__atomic_fetch_sub(&agx_exit_pend_bytes, d->bytes, __ATOMIC_RELAXED);
 		__atomic_fetch_sub(&agx_exit_pend_bos, d->n, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&agx_exit_freed_bytes, d->bytes, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&agx_exit_freed_bytes, d->bytes - kept, __ATOMIC_RELAXED);
 		if (d->bos != NULL) {
 			IODelete(d->bos, AGXBo, d->cap);
 		}
