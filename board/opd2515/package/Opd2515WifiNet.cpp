@@ -4,6 +4,7 @@
 //
 // Uses Opd2515WifiScan.h (shared with tests/wifi_host_test.cpp) for all Apple80211
 // wire ABI layouts, capability bitmap, and scan result timestamp/IE framing.
+#include "Opd2515LinkQuality.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
@@ -30,6 +31,9 @@ extern "C" {
 #include <stdint.h>
 
 extern "C" int opd2515_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
+// bsd/net/kpi_interface.c, KERNEL_PRIVATE: absent from the public Kernel.framework
+// headers, resolved like _kev_post_msg / _ifnet_get_address_list_family at the XNU link.
+extern "C" errno_t ifnet_set_link_quality(ifnet_t, int);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 
 namespace {
@@ -59,6 +63,13 @@ struct WifiNetState {
     uint32_t lastCleanedConnId = 0u;
     uint32_t powerSaveMode = 0u;
     uint64_t linkUpMs = 0u;
+    // Last value handed to ifnet_set_link_quality(). kLqmUnknown is never reported, so
+    // it doubles as the "nothing published yet" sentinel and forces the first report.
+    int32_t  linkQuality = opd2515_lqm::kLqmUnknown;
+    uint32_t lqmReports = 0u;   // accepted ifnet_set_link_quality() transitions
+    uint32_t lqmNoIfnet = 0u;   // dropped: en0 ifnet not attached yet
+    uint32_t lqmSetErrs = 0u;   // dropped: ifnet_set_link_quality() returned non-zero
+    errno_t  lqmLastErr = 0;
     uint32_t loggedGetBits[20] = {}; // tracks first-seen Apple80211 GET types 0..639
     uint32_t loggedSetBits[20] = {}; // tracks first-seen Apple80211 SET types 0..639
     uint32_t ioctlErrLogCnt = 0u;
@@ -132,9 +143,59 @@ void postDriverAvailable(bool avail) {
     postEvent(kEvDriverAvailable, &gNet.availEvTmp, sizeof(gNet.availEvTmp));
 }
 
+// Publish the BSD link-quality metric so configd stops reporting "LinkQuality: off" on
+// the 802.11 medium (IOEthernetInterface only sets it for the Ethernet media types).
+// Only transitions are pushed down, matching the upstream driver's quality != current
+// guard; every discard path below carries its own counter (AGENTS.md zero-silence).
+void updateLinkQuality(bool authorized, int32_t rssiDbm) {
+    const int32_t q = opd2515_lqm::linkQuality(authorized, rssiDbm);
+    if (q == gNet.linkQuality) return;
+    if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
+    if (!gNet.ifp) {
+        gNet.lqmNoIfnet++;
+        if (gNet.lqmNoIfnet <= 8u) {
+            sm8845_usbcon_printf("[wifi-net] lqm %d deferred: en0 ifnet not attached (n=%u)\r\n",
+                                 q, gNet.lqmNoIfnet);
+        }
+        return; // retried on the next link/RSSI update, gNet.linkQuality intentionally unchanged
+    }
+    const errno_t err = ifnet_set_link_quality(gNet.ifp, static_cast<int>(q));
+    if (err != 0) {
+        gNet.lqmSetErrs++;
+        gNet.lqmLastErr = err;
+        // Capped by this branch's own counter, never by the request/success total (L-06);
+        // `net` dump always prints the full lqmSetErrs tally.
+        if (gNet.lqmSetErrs <= 16u) {
+            sm8845_usbcon_printf("[wifi-net] lqm %d REJECTED by ifnet_set_link_quality err=%d (n=%u)\r\n",
+                                 q, err, gNet.lqmSetErrs);
+        }
+        return; // en0 not attached yet (ENXIO) or value rejected; retried on the next update
+    }
+    sm8845_usbcon_printf("[wifi-net] lqm %d -> %d (rssi=%d auth=%u)\r\n",
+                         gNet.linkQuality, q, rssiDbm, authorized ? 1u : 0u);
+    gNet.linkQuality = q;
+    gNet.lqmReports++;
+}
+
+// `authorized` == the firmware peer-authorize state. OPD_STA_UP is entered only after
+// kPeerParamAuthorize is pushed: for WPA2/WPA3 that happens when the 4-way handshake
+// completes (Opd2515Wifi.cpp:3009-3014 -> Opd2515Wpa2.h:1211 handshakeDone, mirrored by
+// Opd2515WifiStatus::eapolDone), for open networks right after assoc
+// (Opd2515Wifi.cpp:5229-5234, where eapolDone legitimately stays false).
+bool statusAuthorized(const Opd2515WifiStatus &st) {
+    return st.state == OPD_STA_UP;
+}
+
 void postLink(bool up) {
     gNet.linkUpMs = up ? nowMs() : 0ULL;
     opd2515_ethernet_wifi_link(up);
+    if (!up) {
+        updateLinkQuality(false, 0);
+        return;
+    }
+    Opd2515WifiStatus st;
+    opd2515_wifi_get_status(&st);
+    updateLinkQuality(statusAuthorized(st), st.rssiDbm);
 }
 
 void postLinkDown(bool involuntary, int reason) {
@@ -260,6 +321,7 @@ void onConnectDone(int result) {
         gNet.linkSuppressed = false;
         if (!gNet.power) {
             gNet.power = true;
+            opd2515_wifi_set_radio_off(false);
             postEvent(kEvPowerChanged, nullptr, 0u);
         }
     }
@@ -445,6 +507,10 @@ void visibleStatus(Opd2515WifiStatus &st) {
         st.freqMhz = 0u;
         st.rssiDbm = 0;
     }
+    // airportd polls RSSI (the kRssi and kCurrentNetwork GET cases below) for as long as
+    // en0 is associated, so refresh the metric from the live value here. postLink() alone
+    // would leave it pinned to the RSSI measured at join time.
+    updateLinkQuality(statusAuthorized(st), st.rssiDbm);
 }
 
 uint32_t mapAppleState(uint32_t s) {
@@ -590,6 +656,10 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             sm8845_usbcon_printf("[wifi-net] airportd SET power=%u (was %u, in=[%u,%u,%u])\r\n",
                                  next ? 1u : 0u, gNet.power ? 1u : 0u, in[0], in[1], in[2]);
             gNet.power = next;
+            // T1: the driver had no way to observe the macOS Wi-Fi switch, so the service
+            // loop kept polling at ~125 Hz with the radio logically off. Mirror it before
+            // tearing the link down so the loop can enter its idle backoff.
+            opd2515_wifi_set_radio_off(!next);
             if (!next) disconnectUser();
             else gNet.linkSuppressed = false;
             opd2515_wifi_awdl_radio_power(next ? 1 : 0);
@@ -1108,6 +1178,9 @@ extern "C" void opd2515_wifi_net_dump_stats(void) {
         gNet.arpLogCnt, gNet.dhcpLogCnt, gNet.icmpLogCnt,
         gNet.dhcpIp[0], gNet.dhcpIp[1], gNet.dhcpIp[2], gNet.dhcpIp[3],
         bsdIp[0], bsdIp[1], bsdIp[2], bsdIp[3], hasBsdIp ? 1u : 0u);
+    sm8845_usbcon_printf(
+        "[wifi-net] lqm: cur=%d reports=%u noIfnet=%u setErr=%u lastErr=%d\r\n",
+        gNet.linkQuality, gNet.lqmReports, gNet.lqmNoIfnet, gNet.lqmSetErrs, gNet.lqmLastErr);
 }
 
 extern "C" bool opd2515_wifi_net_is_attached(void) {

@@ -6,10 +6,12 @@
 //   - board/opd2515/package/Opd2515WifiDpProto.h
 //   - board/opd2515/package/Opd2515Wpa2.h
 //   - board/opd2515/package/Opd2515WifiScan.h
+//   - board/opd2515/package/Opd2515LinkQuality.h
 //
 // Invoked automatically by scripts/preflight_audit.py (Gate C) with -Wall -Wextra -Werror
 // and AddressSanitizer + UndefinedBehaviorSanitizer.
 
+#include "Opd2515LinkQuality.h"
 #include "Opd2515WifiDiagProto.h"
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiDpProto.h"
@@ -1801,6 +1803,262 @@ static void testBssPrimaryChannelAndBleed() {
     assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
 }
 
+// ---------------------------------------------------------------------------
+// BSD ifnet link-quality metric (Opd2515LinkQuality.h), consumed by
+// Opd2515WifiNet.cpp updateLinkQuality(). Fail-before-fix: before the driver was
+// wired up, ifnet_set_link_quality() was never called at all and configd published
+// "LinkQuality: off" on the 802.11 medium forever.
+//
+// Expected values come from XNU's IFNET_LQM_THRESH_* (net/if_private.h:344-351) and
+// the two independent thresholds documented in the header (Apple HT206207 roam
+// trigger -75 dBm, IEEE 802.11-2020 20 MHz MCS 0 sensitivity -82 dBm), NOT from this
+// code's own output.
+static void testLinkQualityMetric() {
+    using namespace opd2515_lqm;
+
+    // Value set is the XNU IFNET_LQM_THRESH_* ABI, not an invented scale.
+    assert(kLqmOff == -2 && kLqmUnknown == -1 && kLqmAbort == 10);
+    assert(kLqmMinimallyViable == 20 && kLqmPoor == 50 && kLqmGood == 100);
+    assert(kMacRoamTriggerDbm == -75 && kMcs0SensitivityDbm == -82);
+
+    // 1. Not authorized (no 4-way handshake / radio off) -> OFF regardless of signal.
+    assert(linkQuality(false, 0) == kLqmOff);
+    assert(linkQuality(false, -30) == kLqmOff);
+    assert(linkQuality(false, -75) == kLqmOff);
+    assert(linkQuality(false, -120) == kLqmOff);
+
+    // 2. rssi == 0 means "no measurement yet", never "0 dBm": report GOOD, not OFF,
+    //    so apsd is not held back while the first beacon measurement lands.
+    assert(linkQuality(true, 0) == kLqmGood);
+
+    // 3. At or above the macOS roam trigger -> GOOD (boundary is inclusive).
+    assert(linkQuality(true, -75) == kLqmGood);
+    assert(linkQuality(true, -74) == kLqmGood);
+    assert(linkQuality(true, -1) == kLqmGood);
+
+    // 4. Below the roam trigger but at or above MCS 0 sensitivity -> POOR.
+    assert(linkQuality(true, -76) == kLqmPoor);
+    assert(linkQuality(true, -81) == kLqmPoor);
+    assert(linkQuality(true, -82) == kLqmPoor);
+
+    // 5. Below MCS 0 sensitivity -> MINIMALLY_VIABLE (still usable, never ABORT).
+    assert(linkQuality(true, -83) == kLqmMinimallyViable);
+    assert(linkQuality(true, -95) == kLqmMinimallyViable);
+    assert(linkQuality(true, -128) == kLqmMinimallyViable);
+
+    // Invariants over the whole RSSI domain the driver can hand us (-200..0 dBm):
+    //   - ABORT (10) is NEVER reported; XNU drops established TCP connections on it.
+    //   - UNKNOWN (-1) is a local sentinel and never leaves this function.
+    //   - the mapping is monotonically non-decreasing in RSSI while authorized.
+    int32_t prev = kLqmOff;
+    for (int32_t rssi = -200; rssi <= 0; ++rssi) {
+        const int32_t q = linkQuality(true, rssi);
+        assert(q != kLqmAbort && q != kLqmUnknown && q != kLqmOff);
+        if (rssi != 0) { // 0 is the "unmeasured" escape hatch, not part of the ramp
+            assert(q >= prev);
+            prev = q;
+        }
+        assert(linkQuality(false, rssi) == kLqmOff);
+    }
+    assert(prev == kLqmGood);
+}
+
+
+// ---------------------------------------------------------------------------
+// T1: WCN7750 service-loop idle pacing (Opd2515Wifi.h, namespace opd2515_wifi_pace),
+// consumed by the production loop in Opd2515Wifi.cpp.
+//
+// Fail-before-fix: the pre-T1 loop had a hard-coded 8 ms floor and no radio-off input, so
+// with the STA down or Wi-Fi switched off in macOS it woke ~125 times a second forever.
+// legacySleepMs() below is a literal transcription of that pre-T1 code (quoted verbatim in
+// docs/porting/FEATURE-GAP-MATRIX.md T1, Opd2515Wifi.cpp:5474-5483); it is the independent
+// oracle for the "escape hatch restores the old behaviour" and "hot paths unchanged"
+// assertions, never the expectation for the new backoff itself.
+static uint32_t legacySleepMs(bool scanActive, bool awdlEnabled, bool joining,
+                              bool connected, uint64_t linkIdleMs) {
+    uint32_t sleepMs = 8u;
+    if (scanActive || awdlEnabled || joining) {
+        sleepMs = 1u;
+    } else if (connected) {
+        sleepMs = (linkIdleMs < 100u) ? 1u : (linkIdleMs < 1000u) ? 4u : 8u;
+    }
+    return sleepMs;
+}
+
+static void testServiceLoopPacing() {
+    using namespace opd2515_wifi_pace;
+
+    // Contract from docs/porting/FEATURE-GAP-MATRIX.md T1 ("sleepMs 提到 200-1000ms", hot
+    // windows stay at 1 ms). Pinned numerically, not against the enum, so widening the
+    // ladder or raising the ceiling cannot pass silently.
+    assert(kPaceHotMs == 1u && kPaceUpMidMs == 4u && kPaceUpSlowMs == 8u);
+    assert(kPaceLegacyIdleMs == 8u);
+    assert(kPaceIdleShortMs == 200u && kPaceIdleMidMs == 500u && kPaceIdleLongMs == 1000u);
+    assert(kIdleRampMidMs == 2000u && kIdleRampLongMs == 10000u);
+
+    // --- Hot-path invariants that L-07 (multi-VDEV "pause during scan + zero-silent
+    // resume") and the WPA2 handshake window depend on. Exhaustive over every input
+    // combination, with the idle/quiet axes at their extremes.
+    const uint64_t kIdle[] = { 0u, 99u, 100u, 999u, 1000u, 10000u };
+    const uint64_t kQuiet[] = { 0u, 1999u, 2000u, 9999u, 10000u, 3600000u };
+    uint32_t sawBackoff = 0u, sawLegacy = 0u, sawConnected = 0u, sawHot = 0u;
+
+    for (int bits = 0; bits < 64; ++bits) {
+        for (uint64_t idleMs : kIdle) {
+            for (uint64_t quietMs : kQuiet) {
+                PaceInputs in{};
+                in.scanActive     = (bits & 1) != 0;
+                in.awdlEnabled    = (bits & 2) != 0;
+                in.joining        = (bits & 4) != 0;
+                in.connected      = (bits & 8) != 0;
+                in.radioOff       = (bits & 16) != 0;
+                in.pendingWork    = (bits & 32) != 0;
+                in.backoffEnabled = true;
+                in.linkIdleMs     = idleMs;
+                in.quietMs        = quietMs;
+
+                const PaceDecision d = paceServiceLoop(in);
+
+                // Never slower than the 1 s ceiling, never a zero-delay spin.
+                assert(d.sleepMs >= 1u && d.sleepMs <= 1000u);
+                assert(d.reason < kPaceReasonCount);
+                // Only the long idle backoff parks on the wake event.
+                assert(d.interruptible == paceIsIdleBackoff(d));
+
+                if (in.scanActive || in.awdlEnabled || in.joining || in.pendingWork) {
+                    // Scan / AWDL / handshake / queued work: 1 ms, exactly as before T1.
+                    assert(d.sleepMs == kPaceHotMs);
+                    assert(!d.interruptible);
+                    sawHot++;
+                } else if (in.connected && !in.radioOff) {
+                    // Associated ramp must be bit-for-bit the pre-T1 ladder.
+                    assert(d.reason == kPaceConnected);
+                    assert(d.sleepMs == legacySleepMs(false, false, false, true, idleMs));
+                    assert(!d.interruptible);
+                    sawConnected++;
+                } else {
+                    // The only state the backoff may engage in.
+                    assert(d.reason == kPaceIdleBackoff);
+                    assert(d.sleepMs >= kPaceIdleShortMs);
+                    assert(d.interruptible);
+                    sawBackoff++;
+                }
+
+                // Escape hatch: with backoff disabled EVERY input reproduces the pre-T1
+                // sleep exactly, so `s6 wifi pace off` is a byte-exact rollback.
+                PaceInputs off = in;
+                off.backoffEnabled = false;
+                const PaceDecision od = paceServiceLoop(off);
+                assert(od.sleepMs == legacySleepMs(in.scanActive, in.awdlEnabled, in.joining,
+                                                   in.connected, idleMs));
+                assert(od.reason == kPaceBackoffDisabled);
+                assert(!od.interruptible);
+                sawLegacy++;
+            }
+        }
+    }
+    // Every branch of the decision was actually exercised by the sweep.
+    assert(sawHot > 0u && sawConnected > 0u && sawBackoff > 0u && sawLegacy > 0u);
+
+    // --- Idle ramp boundaries (200 -> 500 -> 1000 ms).
+    PaceInputs idle{};
+    idle.backoffEnabled = true;          // STA down, radio on, nothing queued
+    idle.linkIdleMs = 10000u;
+    const struct { uint64_t quietMs; uint32_t want; } kRamp[] = {
+        { 0u,       kPaceIdleShortMs },
+        { 1999u,    kPaceIdleShortMs },
+        { 2000u,    kPaceIdleMidMs   },
+        { 9999u,    kPaceIdleMidMs   },
+        { 10000u,   kPaceIdleLongMs  },
+        { 86400000u, kPaceIdleLongMs },
+    };
+    for (const auto &r : kRamp) {
+        idle.quietMs = r.quietMs;
+        const PaceDecision d = paceServiceLoop(idle);
+        assert(d.sleepMs == r.want && d.reason == kPaceIdleBackoff && d.interruptible);
+    }
+
+    // --- Radio off while still "connected" (macOS switch flipped before the teardown
+    // lands) must back off rather than keep the associated ladder.
+    PaceInputs radioOff{};
+    radioOff.connected = true;
+    radioOff.radioOff = true;
+    radioOff.backoffEnabled = true;
+    radioOff.linkIdleMs = 0u;            // would be 1 ms on the associated ladder
+    radioOff.quietMs = 10000u;
+    const PaceDecision ro = paceServiceLoop(radioOff);
+    assert(ro.sleepMs == kPaceIdleLongMs && ro.reason == kPaceIdleBackoff && ro.interruptible);
+
+    // --- Wake semantics: queued work outranks the backoff even with the radio off, so a
+    // producer can never be stranded behind a 1 s tick.
+    PaceInputs queued = radioOff;
+    queued.pendingWork = true;
+    const PaceDecision q = paceServiceLoop(queued);
+    assert(q.sleepMs == kPaceHotMs && q.reason == kPacePendingWork && !q.interruptible);
+
+    // --- Priority order: scan > AWDL > join > pendingWork, all ahead of the backoff.
+    PaceInputs all{};
+    all.backoffEnabled = true;
+    all.scanActive = all.awdlEnabled = all.joining = all.pendingWork = true;
+    assert(paceServiceLoop(all).reason == kPaceScanActive);
+    all.scanActive = false;
+    assert(paceServiceLoop(all).reason == kPaceAwdlActive);
+    all.awdlEnabled = false;
+    assert(paceServiceLoop(all).reason == kPaceJoining);
+    all.joining = false;
+    assert(paceServiceLoop(all).reason == kPacePendingWork);
+    all.pendingWork = false;
+    assert(paceServiceLoop(all).reason == kPaceIdleBackoff);
+}
+
+// Associated-BSS signal refresh gating (T2 tail): the firmware is only polled once the
+// beacon-derived RSSI has actually gone stale, at most once per 5 s.
+static void testRssiRefreshGating() {
+    using namespace opd2515_wifi_pace;
+
+    assert(kRssiRefreshIntervalMs == 5000u);
+
+    // Not associated: never poll, whatever the timestamps say.
+    assert(paceRssiRefreshVerdict(false, 100000u, 0u, 0u) == kRssiSkipNotAssociated);
+    assert(paceRssiRefreshVerdict(false, 100000u, 1u, 1u) == kRssiSkipNotAssociated);
+
+    // Fresh link, nothing ever sent or received: poll once immediately after the join so the
+    // metric does not sit on the pre-join scan sample.
+    assert(paceRssiRefreshVerdict(true, 100000u, 0u, 0u) == kRssiRequest);
+
+    // Rate limit on our own request, inclusive at the boundary.
+    assert(paceRssiRefreshVerdict(true, 100000u, 99000u, 0u) == kRssiSkipRateLimited);
+    assert(paceRssiRefreshVerdict(true, 100000u, 95001u, 0u) == kRssiSkipRateLimited);
+    assert(paceRssiRefreshVerdict(true, 100000u, 95000u, 0u) == kRssiRequest);
+
+    // Beacons of the joined AP still arriving: no firmware traffic at all.
+    assert(paceRssiRefreshVerdict(true, 100000u, 0u, 99999u) == kRssiSkipBeaconsFresh);
+    assert(paceRssiRefreshVerdict(true, 100000u, 0u, 95001u) == kRssiSkipBeaconsFresh);
+    assert(paceRssiRefreshVerdict(true, 100000u, 0u, 95000u) == kRssiRequest);
+
+    // Rate limit wins over staleness (never two requests inside one interval).
+    assert(paceRssiRefreshVerdict(true, 100000u, 99999u, 1u) == kRssiSkipRateLimited);
+
+    // Clock going backwards (mach_continuous_time vs a stale cached stamp) must not latch
+    // the gate shut: an impossible future timestamp falls through to a request.
+    assert(paceRssiRefreshVerdict(true, 1000u, 99999u, 0u) == kRssiRequest);
+    assert(paceRssiRefreshVerdict(true, 1000u, 0u, 99999u) == kRssiRequest);
+
+    // A connected link whose beacons dried up gets exactly one request per interval.
+    uint64_t lastReq = 0u;
+    const uint64_t lastBeacon = 10000u;   // beacons stopped at t=10 s
+    uint32_t requests = 0u;
+    for (uint64_t now = 10000u; now <= 40000u; now += 100u) {   // 30 s of 100 ms ticks
+        if (paceRssiRefreshVerdict(true, now, lastReq, lastBeacon) == kRssiRequest) {
+            requests++;
+            lastReq = now;
+        }
+    }
+    // t=15000 is the first stale tick, then every 5 s: 15/20/25/30/35/40 s.
+    assert(requests == 6u);
+    assert(lastReq == 40000u);
+}
+
 int main() {
     testJoinBssSelection();
     testScanCacheRefresh();
@@ -1814,6 +2072,9 @@ int main() {
     testWpa3Interop();
     testWpa3SaePmfAndHe160();
     testWifiDiagAndVrmAgg();
-    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r) 100%% GREEN!\n");
+    testLinkQualityMetric();
+    testServiceLoopPacing();
+    testRssiRefreshGating();
+    std::printf("PASS: real-source Mac host suite (CE/HTC/WMI 13 cmds + DP/HTT + REO-ADDBA + WPA2/WPA3-SAE/PMF + HE160 + Apple80211 26C5035r + ifnet LQM + service-loop pacing) 100%% GREEN!\n");
     return 0;
 }
