@@ -26,12 +26,23 @@
 #include <libkern/libkern.h>
 #include <string.h>
 
+extern "C" {
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+}
+
 #include "Opd2515PowerProto.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
+#include "Opd2515LpmBridge.h"
 
 using namespace opd2515_power;
+static_assert(opd2515_lpm_bridge::kLpmConservativeProfile == kThermalProfileBalanced,
+              "LPM conservative profile must stay ThermalProfile Balanced");
+
+extern struct sysctl_oid_list sysctl__kern_children;
 extern "C" int opd2515_buttons_is_screen_off(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
@@ -2208,6 +2219,90 @@ static int parseStage7Cmd(const char *line) {
     return 0;
 }
 
+// ----------------------------------------------------------------------------
+// macOS Low Power Mode bridge: kern.opd2515.lpm (root RW, kRwIntRoot).
+// Attaches as a child of the existing HwMon `kern.opd2515` node. Does not
+// touch govThreadMain / govTickOnce thermal or frequency math.
+// ----------------------------------------------------------------------------
+static opd2515_lpm_bridge::LpmKernelState gLpmBridge = {};
+static struct sysctl_oid gOidLpm = {};
+
+static int sysctlLpm(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(__atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE));
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+
+    opd2515_lpm_bridge::LpmKernelState st = {};
+    st.lpmOn            = __atomic_load_n(&gLpmBridge.lpmOn, __ATOMIC_ACQUIRE);
+    st.savedUserProfile = __atomic_load_n(&gLpmBridge.savedUserProfile, __ATOMIC_ACQUIRE);
+    st.savedValid       = __atomic_load_n(&gLpmBridge.savedValid, __ATOMIC_ACQUIRE);
+    const uint32_t cur  = __atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE);
+    const auto d = opd2515_lpm_bridge::lpmEvaluateWrite(st, val, cur);
+    if (d.error != opd2515_lpm_bridge::kLpmStatusOk) return EINVAL;
+
+    __atomic_store_n(&gLpmBridge.lpmOn, d.newLpmOn, __ATOMIC_RELEASE);
+    if (d.saveUserProfile) {
+        __atomic_store_n(&gLpmBridge.savedUserProfile, d.savedUserProfile, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLpmBridge.savedValid, 1u, __ATOMIC_RELEASE);
+    }
+    if (d.applyProfile) {
+        __atomic_store_n(&gMcHotCapUserOverride, 0u, __ATOMIC_RELEASE);
+        applyThermalProfile(static_cast<uint8_t>(d.profile));
+    }
+    if (d.saveUserProfile || d.applyProfile || d.newLpmOn != st.lpmOn) {
+        sm8845_usbcon_printf(
+            "\r\n[lpm] sysctl lpm=%u profile %u -> %u saved=%u\r\n",
+            d.newLpmOn, cur,
+            d.applyProfile ? d.profile : cur,
+            d.saveUserProfile ? d.savedUserProfile : st.savedUserProfile);
+    }
+    return 0;
+}
+
+__attribute__((noinline))
+static struct sysctl_oid_list *findOpd2515Children(void) {
+    struct sysctl_oid *oid = nullptr;
+    SLIST_FOREACH(oid, &sysctl__kern_children, oid_link) {
+        if (oid == nullptr || oid->oid_name == nullptr) continue;
+        if ((oid->oid_kind & CTLTYPE) != CTLTYPE_NODE) continue;
+        if (strcmp(oid->oid_name, "opd2515") != 0) continue;
+        return static_cast<struct sysctl_oid_list *>(oid->oid_arg1);
+    }
+    return nullptr;
+}
+
+static void registerLpmChild(struct sysctl_oid_list *parent) {
+    // Same kRwIntRoot / regChild pattern as Opd2515HwMon.cpp (root-only RW int).
+    const int kRwIntRoot = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    memset(&gOidLpm, 0, sizeof(gOidLpm));
+    gOidLpm.oid_parent  = parent;
+    gOidLpm.oid_number  = OID_AUTO;
+    gOidLpm.oid_kind    = kRwIntRoot;
+    gOidLpm.oid_name    = "lpm";
+    gOidLpm.oid_handler = sysctlLpm;
+    gOidLpm.oid_fmt     = "I";
+    gOidLpm.oid_descr   = "macOS Low Power Mode bridge (0=restore user profile, 1=Balanced)";
+    gOidLpm.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gOidLpm);
+}
+
+static void lpmSysctlRegisterThread(void *, wait_result_t) {
+    // thermal_power_init runs before hwmon_init; wait for kern.opd2515 parent.
+    // Do not create a second "opd2515" node (would shadow hwmon children).
+    for (uint32_t i = 0u; i < 50u; ++i) {
+        struct sysctl_oid_list *parent = findOpd2515Children();
+        if (parent != nullptr) {
+            registerLpmChild(parent);
+            sm8845_usbcon_printf("\r\n[lpm] sysctl kern.opd2515.lpm registered\r\n");
+            thread_terminate(current_thread());
+            return;
+        }
+        IOSleep(20u);
+    }
+    sm8845_usbcon_printf("\r\n[lpm] sysctl kern.opd2515.lpm NOT registered (parent missing)\r\n");
+    thread_terminate(current_thread());
+}
+
 } // namespace
 
 extern "C" uint8_t opd2515_thermal_get_pressure(void) {
@@ -2401,6 +2496,12 @@ extern "C" void opd2515_thermal_power_init(void) {
     gTsens.cachedGpuDeciC = kTsensInvalidDeciC;
     gTsens.cachedOverallDeciC = kTsensInvalidDeciC;
     sm8845_usbcon_register_cmd(parseStage7Cmd);
+    {
+        thread_t th = nullptr;
+        if (kernel_thread_start(lpmSysctlRegisterThread, nullptr, &th) == KERN_SUCCESS) {
+            thread_deallocate(th);
+        }
+    }
 
     uint32_t s7 = 2u; // default = former opd-stage7=2 (gov + DCVS + IFPC + C4/CL5)
     uint32_t s7off = 0u, rel = 0u, cl5off = 0u;
