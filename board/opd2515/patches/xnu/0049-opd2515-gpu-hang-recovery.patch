@@ -1,0 +1,85 @@
+# GPU-06: SM8845P / OPD2515 GPU hang-recovery attach point (default OFF).
+#
+# IOKit owns the 11-step machine (Opd2515AgxRecoveryProto.h). This file is the
+# XNU-side hangcheck constants + a no-op SMMU-fault trampoline so a later
+# SMMU IRQ path can call in without a new ABI. Does not write SCMI RX.
+# Does not copy SM8750/A830 GBIF/RBBM bit recipes.
+#
+# Patch number 0049 (after PWR-03 0048). Hot-Toggle: enabled starts at 0.
+#
+# TODO(E1): wire apps-smmu GPU CB FSR/FAR here once the CB number is dumped
+# on OPD2515 (not assumed from oneplus CB0/CB2).
+diff --git a/osfmk/arm64/opd2515_gpu_recovery.c b/osfmk/arm64/opd2515_gpu_recovery.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/opd2515_gpu_recovery.c
+@@ -0,0 +1,57 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * OPD2515 GPU hangcheck constants (Linux msm 250/500 ms) and an SMMU-fault
++ * trampoline. IOKit implements the 11-step recover. Default OFF.
++ */
++#include <mach/mach_types.h>
++#include <kern/locks.h>
++
++#define OPD_GPU_WD_PERIOD_MS  250u
++#define OPD_GPU_WD_LIMIT_MS   500u
++
++static uint32_t g_gpu_rec_en;
++static void (*g_gpu_smmu_hook)(uint64_t far, uint32_t fsr, uint32_t cb);
++
++uint32_t
++opd2515_gpu_hangcheck_period_ms(void)
++{
++	return OPD_GPU_WD_PERIOD_MS;
++}
++
++uint32_t
++opd2515_gpu_hangcheck_limit_ms(void)
++{
++	return OPD_GPU_WD_LIMIT_MS;
++}
++
++void
++opd2515_gpu_recovery_xnu_set_enabled(uint32_t on)
++{
++	__atomic_store_n(&g_gpu_rec_en, on ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
++uint32_t
++opd2515_gpu_recovery_xnu_enabled(void)
++{
++	return __atomic_load_n(&g_gpu_rec_en, __ATOMIC_ACQUIRE);
++}
++
++void
++opd2515_gpu_recovery_set_smmu_hook(void (*fn)(uint64_t, uint32_t, uint32_t))
++{
++	g_gpu_smmu_hook = fn;
++}
++
++void
++opd2515_gpu_smmu_fault_xnu(uint64_t far, uint32_t fsr, uint32_t cb)
++{
++	void (*fn)(uint64_t, uint32_t, uint32_t);
++
++	if (__atomic_load_n(&g_gpu_rec_en, __ATOMIC_ACQUIRE) == 0u) {
++		return;
++	}
++	fn = g_gpu_smmu_hook;
++	if (fn != NULL) {
++		fn(far, fsr, cb);
++	}
++}
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -72,6 +72,7 @@
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+ osfmk/arm64/machine_task.c		standard
+ osfmk/arm64/opd2515_s2idle.c	standard
++osfmk/arm64/opd2515_gpu_recovery.c	standard
+ osfmk/arm/machine_routines_apple.c	optional nos_arm_asm
+ osfmk/arm/pal_routines.c		standard
+ osfmk/arm/preemption_disable.c	standard

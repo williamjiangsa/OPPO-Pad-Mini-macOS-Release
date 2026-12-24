@@ -43,3 +43,4 @@
 0046-opd2515-usbcon-s2idle-gate.patch
 0047-opd2515-ufs-auto-hibern8.patch
 0048-opd2515-s2idle-core.patch
+0049-opd2515-gpu-hang-recovery.patch
