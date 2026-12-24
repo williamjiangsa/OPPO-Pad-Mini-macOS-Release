@@ -293,7 +293,8 @@ bash scripts/check_prereqs.sh
 
 如果你的平板尚未装过 macOS 27.3，请按完整 7 步可复现教程操作（覆盖降级解锁 → 分区 → 构建 `SHNGROOT v2` → 提取本机固件 → 本地源码构建 `out/opd2515-stage6b.img` → 首次 `--init-data` → 随行套件）：  
 - **[docs/FIRST_TIME_INSTALL.md · 新增用户从零安装完整教程（0→1）](docs/FIRST_TIME_INSTALL.md)**  
-- **[docs/INSTALLER_GUIDE.md · 平板端自助安装环境（开发中）：装机与后续升级/重装/恢复全程免电脑的目标方案](docs/INSTALLER_GUIDE.md)**  
+- **[docs/INSTALLER_GUIDE.md · 平板端自助安装环境（开发中）：装机与后续升级/重装/恢复全程免电脑的目标方案](docs/INSTALLER_GUIDE.md)**
+- **[docs/INSTALLER_RUNBOOK.md · installer.img 实机验证作业手册（可直接交给 AI 执行）](docs/INSTALLER_RUNBOOK.md)**  
 - **[docs/BUILD_FROM_SOURCE.md · 从源码构建详细手册（含三源架构与环境依赖）](docs/BUILD_FROM_SOURCE.md)**
 
 ### 路线 U：存量用户安全升级（`v0.1.0`–`v0.4.0` → 最新版，100% 保留数据）

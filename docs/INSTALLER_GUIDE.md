@@ -1,6 +1,8 @@
 # OPD2515 平板端自助安装指南（installer.img）
 
 > 状态：开发中。本文描述 installer.img 落地后的目标流程；标注【待真机验证】的条目尚未在实机确认。
+>
+> 要**实际执行**真机验证，请用 [docs/INSTALLER_RUNBOOK.md](INSTALLER_RUNBOOK.md)——那是一份可直接交给 AI 执行的作业手册，含逐条命令、判读标准与失败处置。
 
 ## 准备工作
 
