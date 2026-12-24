@@ -284,6 +284,9 @@ git branch -D opd2515-telemetry-fix   # 需要时彻底丢弃
 
 ### 5.3 落码待办（**不在我的可改范围，请指挥部派工**）
 
+> 📌 **本表的 6 条已与安全线新增的 4 条合并，整理为统一的「移交清单」**（含建议承接工人与优先级），见
+> [`SECURITY-BOUNDARY.md`](SECURITY-BOUNDARY.md) **附录 A**。指挥部收尾派工请以该附录为准，本表保留原始出处。
+
 | # | 事项 | 落点 | 归属 |
 |---|---|---|---|
 | 1 | **在有 Rust 工具链的构建机上编译 `opd2515-telemetry-fix`** 并跑 `check-native-metal-frontend-host.py` | 构建机 | 任何工人，**先于 push** |
