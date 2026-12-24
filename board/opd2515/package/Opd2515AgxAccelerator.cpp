@@ -77,6 +77,7 @@
 #include "Opd2515AgxRecoveryProto.h"
 #include "Opd2515AgxExitReclaim.h"
 #include "Opd2515AgxExitReclaimProto.h"
+#include "Opd2515AgxBoHist.h"
 
 #if defined(XNU_TARGET_OS_OSX)
 
@@ -1789,6 +1790,51 @@ opd2515_agx_get_rt_nc(void)
 	return __atomic_load_n(&gAgxRtNc, __ATOMIC_ACQUIRE);
 }
 
+/*
+ * GPU-01 dump helper: size histogram of one client's live BOs.
+ * Counters live in BSS (not usbconDump's frame): Opd2515AgxAccelerator.late.o
+ * already has a 1088 B legacy stack ceiling; new frames must stay <= 512 B.
+ * agx_clients_lock serializes dump, so this scratch is not a new lock-order.
+ */
+static uint32_t gAgxDumpHistN[opd2515_agx_hist::kAgxHistBuckets];
+static uint64_t gAgxDumpHistB[opd2515_agx_hist::kAgxHistBuckets];
+
+__attribute__((noinline))
+static void
+agx_hist_snapshot(const AGXBo *bos, uint32_t cap)
+{
+	for (unsigned b = 0; b < opd2515_agx_hist::kAgxHistBuckets; b++) {
+		gAgxDumpHistN[b] = 0;
+		gAgxDumpHistB[b] = 0;
+	}
+	for (uint32_t i = 0; i < cap; i++) {
+		const AGXBo *b = &bos[i];
+		if (b->handle == 0 || b->memory == NULL) {
+			continue;
+		}
+		opd2515_agx_hist::agx_hist_add(b->bytes, gAgxDumpHistN, gAgxDumpHistB);
+	}
+}
+
+__attribute__((noinline))
+static void
+agx_hist_print_row(const char *name, int pid, uint32_t bos, const uint32_t *hist, const uint64_t *histBytes)
+{
+	if (bos == 0) {
+		return;
+	}
+	/* Separate row: the [agx] wc=... bos= line keeps its shape for parse_agx_mem(). */
+	sm8845_usbcon_printf(
+	    "[agx] %s(%d): hist 64K/256K/1M/1.25M/1.5M/1.75M/2M/16M/+ = %u/%u/%u/%u/%u/%u/%u/%u/%u"
+	    " MB %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\r\n",
+	    name, pid, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], hist[8],
+	    (unsigned long long)(histBytes[0] >> 20), (unsigned long long)(histBytes[1] >> 20),
+	    (unsigned long long)(histBytes[2] >> 20), (unsigned long long)(histBytes[3] >> 20),
+	    (unsigned long long)(histBytes[4] >> 20), (unsigned long long)(histBytes[5] >> 20),
+	    (unsigned long long)(histBytes[6] >> 20), (unsigned long long)(histBytes[7] >> 20),
+	    (unsigned long long)(histBytes[8] >> 20));
+}
+
 __attribute__((noinline))
 void
 AGXDeviceUserClient::usbconDump(void)
@@ -1843,6 +1889,7 @@ AGXDeviceUserClient::usbconDump(void)
 		const uint32_t cap = c->cap_;
 		uint64_t own = 0, imp = 0, big = 0;
 		uint32_t bos = 0, views = 0;
+		agx_hist_snapshot(NULL, 0); /* GPU-01: clear BSS buckets; filled in this same walk */
 		for (uint32_t i = 0; i < cap; i++) {
 			const AGXBo * b = &c->bos_[i];
 
@@ -1861,6 +1908,7 @@ AGXDeviceUserClient::usbconDump(void)
 			if (b->bytes > big) {
 				big = b->bytes;
 			}
+			opd2515_agx_hist::agx_hist_add(b->bytes, gAgxDumpHistN, gAgxDumpHistB);
 		}
 		const uint32_t refus = (uint32_t)__atomic_load_n(&c->own_refused_, __ATOMIC_RELAXED);   /* T7.2: cap refusals */
 		IOLockUnlock(c->lock_);
@@ -1880,6 +1928,7 @@ AGXDeviceUserClient::usbconDump(void)
 		    longw, msubs, mskips, (unsigned long long)mckb,
 		    bos, cap, (unsigned long long)(own >> 20), (unsigned long long)(imp >> 20), views,
 		    (unsigned long long)(big >> 10), refus);
+		agx_hist_print_row(c->name_, c->pid_, bos, gAgxDumpHistN, gAgxDumpHistB);
 	}
 	IOLockUnlock(agx_clients_lock);
 	const uint64_t leakB = __atomic_load_n(&agx_leak_bytes, __ATOMIC_RELAXED);
