@@ -1,8 +1,20 @@
 # SEC-02 · AppleKeyStore / SecureToken / SEP 能力上报路径调研
 
-> 阶段 2 · 安全线任务 **SEC-02**（`docs/porting/PHASE2-PLAN.md` 线 3）的调研产出。
+> 阶段 2 · 安全线任务 **SEC-02**（`docs/porting/PHASE2-PLAN.md:119`）的调研产出。
 > **性质：纯调研分析，本次不改任何代码、不改任何配置。**
 > 承接任务：SEC-03（修复方案）、SEC-04（《账户安全边界》定稿与用户文档）。
+
+> ## ⚠️ 本文已被 SEC-03 部分更正，请连同 [`SEC-03-PASSWD-RCA.md`](SEC-03-PASSWD-RCA.md) 一起阅读
+>
+> SEC-03 取回了本文 §2.1 列为「最大盲区」的上游源码（`UniXNU/AppleKeyStoreState`），据此**更正了本文三处结论**。正文相应位置已就地加上 `🔄 SEC-03 更正` 标记，摘要如下：
+>
+> | 本文原结论 | SEC-03 的更正 | 位置 |
+> |---|---|---|
+> | **F12**：本仓无 `AppleFDEKeyStore` / `AppleCredentialManager` 等价物 | ⚠️ grep 无误但**推论错误**：这两个 **Apple 原厂 kext 已被 prelink 进内核集合**（UniXNU OS profile `roots`）；被显式排除的是 `AppleSEPManager` / `IOSlaveProcessor` | §3.2 F12、§4.2 H3 |
+> | **H3**（`AppleFDEKeyStore` 缺失导致 #97） | ❌ **证伪**。#97 的真实缺口是 **AKS selector 84（`aks_fv_owners_exist`）在本地 pin 中根本不存在** | §4.2 |
+> | **问题②**：P-256 失败点未知（E0） | ✅ **已定论（F）**：上游 selector 43 **显式拒绝非对称密钥**（`kt != 0` → `0xe00002c7`）且 macOS 默认整体关闭 → **不是缺口，是上游刻意不支持** | §4.1、§4.4 P1 |
+>
+> 此外 SEC-03 补充了 §2.2 的编号考据：`UniXNU` 是一个 **GitHub 组织**，`AppleKeyStoreState` 等是其下的独立仓库；代码注释中的 "`UniXNU/AppleKeyStoreState#4`" 指该独立仓库的 PR #4。「UniXNU #413」极可能是跨仓编号误记。
 
 | 项 | 值 |
 |---|---|
@@ -48,6 +60,7 @@
    - **C3 · `vmm-hide` 选择性隐藏虚拟化标志**：`KeyStoreProbe.cpp:24-31` 让 `akd`/`fairplayd`/`apsd`/`identityservicesd` 等**恰恰是凭据相关**的守护进程读到 `kern.hv_vmm_present = 0`，而内核 `/defaults/vmm-present` 实际是 `1`（`board.toml:346`）。
    - **C4 · `F_SETPROTECTIONCLASS` 静默成功**：`0026-upstream-native-non-cprotect-compat.patch` 让非 `MNT_CPROTECT` 卷上的"设置文件保护等级"**返回 0（成功）而实际不生效**。
 3. **问题②（P-256 生成失败）的前提无法证实**：所谓 `UniXNU issue #413` **不存在**（HTTP 404），UniXNU 仓库中**搜不到任何** SEP / P-256 / SecureEnclave 相关 issue（§2.2）。真实存在、且症状同族的是本仓 **#97**（改密码 → 创建首个 SEP 凭据失败，`AKS Code: e00002c7`）与 **#114**。本文据此把问题② 重构为"**AKS 选择器缺口导致的凭据类操作失败**"来分析，并明确标注哪些部分仍是对未证实前提的推演。
+   **🔄 SEC-03 已把问题② 结清（F）**：P-256 之所以不可用，不是"选择器缺口"，而是上游 `aks_ref_key_*`（selector 43）**显式拒绝非对称密钥**且在 macOS 上默认关闭——**这是刻意的诚实设计，不是缺陷**。本文 §4.4 P1 已就地更正。
 4. **`#97` 的错误码与仓库常量精确对上（E1，本文最高等级证据）**：`#97` 日志里的 `AKS Code: e00002c7`，与 `tests/keystore_config_host_test.cpp:20` 中传给 AKS 适配层的 `unsupported = 0xe00002c7`（即 `kIOReturnUnsupported`）**是同一个常量**。这把"未实现的 AKS 选择器返回 `kAksUnsupported`"从猜测提升为"错误码来源高度一致"。
 5. **问题③结论：QSEE/TrustZone 与 SEP 的真实兼容面 ≈ 0**（§5）。本移植**已经在用** TrustZone——但只用了 `QCOM_SCM_SVC_PIL`(0x02) 的 PAS 外设认证（`QcomScm.h:10-15`），那是"给固件做签名校验并放行"，与"替苹果 Security 框架保管用户密钥"是完全不同的 API 族。叠加 **XNU 只是 Gunyah 的 EL1 客户机**（`board.toml:7`）这一事实，QSEE Keymaster/Gatekeeper 路线不具备工程可行性。
 6. **《本设备账户安全边界》初稿见 §6。** 一句话版本：**这台设备上没有任何"硬件保管的用户密钥"。所有账户与锁屏保护都是软件实现，其安全性上限等于"攻击者能否读到这块盘"。**
@@ -67,12 +80,16 @@
 | 目标设备真机日志 / `log stream` | ❌ 本次未接触真机 | **因此本文没有任何 E2/E3** |
 
 > **给指挥部的动作项（不在我的可改文件范围内）**：若要把问题② 推到 E2，必须先在构建机上 `git clone` 出 `work/UniXNU` 并把 `drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp` 的 selector 表贴进本文 §4.1。
+>
+> **🔄 SEC-03 已完成此动作项。** 源码位于 `/Users/mac/Project/UniXNU`（工人 C 克隆，**不在本仓内**）。
+> 注意：`drivers/AppleKeyStoreState` 是**独立仓库的子模块**，`git clone` 不带 `--recursive` 时目录为空，需 `git submodule update --init drivers/AppleKeyStoreState`。
+> 📌 **另一个本仓缺陷（SEC-03 新发现）**：`pins/` 下**只封存了 Apple 侧版本，完全没有封存任何 UniXNU 侧 commit**，`board.toml:352` 仅写了相对路径。这意味着同一份本仓代码在不同机器上可能编出不同的 AKS 行为。建议阶段 0 的 S0-1 补一个 `pins/unixnu.lock.toml`。
 
 ### 2.2 社区 issue 核实结果（阶段 0 纪律：先核实再引用）
 
 | 任务书引用 | 核实结果 | 等级 |
 |---|---|---|
-| `UniXNU #413`（"SE 可用但 P-256 生成失败，Codex/ChatGPT 远程授权失败"） | ❌ **不存在**。`github.com/GuangYiDing/UniXNU/issues/413` 返回 **HTTP 404**；同仓 `pull/1` 可正常访问（证明仓库公开、不是权限问题）；在 UniXNU 仓内搜索 `SEP OR P-256 OR SecureEnclave` → **No results** | F |
+| `UniXNU #413`（"SE 可用但 P-256 生成失败，Codex/ChatGPT 远程授权失败"） | ❌ **不存在**。`github.com/GuangYiDing/UniXNU/issues/413` 返回 **HTTP 404**；同仓 `pull/1` 可正常访问（证明仓库公开、不是权限问题）；在该仓内搜索 `SEP OR P-256 OR SecureEnclave` → **No results**。<br>**🔄 SEC-03 补充考据**：`UniXNU` 同时是一个 **GitHub 组织**，`AppleKeyStoreState`、`SoftwareAES`、`GopFramebuffer`、`ArmCpu` 等都是其下的**独立仓库**（见 `UniXNU/.gitmodules`）。代码注释里的 "`UniXNU/AppleKeyStoreState#4`"、"`AppleKeyStoreState#4 (22556aee)`" 指的是**该独立仓库的 PR #4**。→「UniXNU #413」**极可能是跨仓编号误记**。建议 S0-3 按"组织内全部仓库"重新检索，而不是只查 `GuangYiDing/UniXNU` 一个仓。 | F |
 | `UniXNU #428` | ❌ 未能证实（同仓无相关 issue） | F |
 | `OPPO #97`（本地密码修改失败） | ✅ **真实存在且 Open**。标题：`[Bug] v0.5.2 修改本地登录密码时创建首个 SEP 凭据失败，AKS 返回 0xe00002c7` | F |
 | `OPPO #85`（GPU 内存） | ✅ 真实存在且 Open（供 GPU 线交叉确认） | F |
@@ -173,7 +190,7 @@
 | F9 | `PE_builtin_boot_args` 对 `akd, fairplayd, fairplaydeviceidentityd, apsd, identityservicesd, imagent, sharingd, rapportd, bluetoothd…` 隐藏 VMM 标志 | `board/opd2515/package/KeyStoreProbe.cpp:24-31` |
 | F10 | `vmm-hide` 的匹配逻辑被扩到 1024 字节并支持 `+`→空格 转义 | `board/opd2515/patches/xnu/0041-opd2515-vmm-hide-1024-and-space-escape.patch` |
 | F11 | `acm_fastsim=1` 在 `kernel_args` 中；**全仓除这一行外无任何其他引用/文档** | `board/opd2515/board.toml:208`（grep 全仓仅此一处） |
-| F12 | 本仓**完全没有** `AppleFDEKeyStore` / `AppleSEPKeyStore` / `AppleCredentialManager` 的任何等价物（全仓 grep 零命中） | — |
+| F12 | ~~本仓**完全没有** `AppleFDEKeyStore` / `AppleSEPKeyStore` / `AppleCredentialManager` 的任何等价物（全仓 grep 零命中）~~ **🔄 SEC-03 更正**：grep 结果无误，但推论错误。这三者是 Apple 原厂 kext，由 UniXNU 的 OS profile 决定是否 prelink——实际 `AppleCredentialManager` 与 `AppleFDEKeyStore` **均已 prelink**（`AppleEffaceableStorage` 亦然）；`AppleSEPManager` / `IOSlaveProcessor` 被 `!` 显式排除；`AppleSEPKeyStore` 不在 roots，故须由 shim 提供 `AppleKeyStore`。详见 `SEC-03-PASSWD-RCA.md` §8.3 | `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml:63`（该 profile 的 `kernelcache_sha256` 与本仓 `pins/apple.lock.toml` 一致） |
 | F13 | 本仓**完全没有** FileVault / `newfs_apfs -E` / 卷加密相关代码或文档（全仓 grep 零命中） | — |
 | F14 | XNU 运行在 Gunyah EL2 之下的 EL1 客户机；所有 MMIO 被 EL2 陷入，驱动必须保证 ISV=1 | `board/opd2515/board.toml:7`；`board/opd2515/scripts/driver_obj_audit.py:62-74` |
 
@@ -182,6 +199,16 @@
 #### C1 · `AppleKeyStore` 类名占位 —— 结构性误报的总开关
 
 **事实**：F1/F2。**论断（E0）**：任何以"`AppleKeyStore` 类/服务存在"作为 SEP 探测手段的上层代码，在本设备上都会得到肯定答复，而其背后既无 SEP、也无硬件密钥。
+
+> **🔄 SEC-03 补强（本条已提到 F）**：真机取样证明这不只是"可能被误读"，而是**定义层面的等同**——真 Apple Silicon 上 `AppleKeyStore` 服务的发布者就是 SEP 钥匙库本身：
+> ```
+> +-o AppleKeyStore  <class AppleKeyStore, ...>
+>     "IOClass"              = "AppleKeyStore"
+>     "CFBundleIdentifier"   = "com.apple.driver.AppleSEPKeyStore"   ← 发布者即 SEP 钥匙库
+>     "IOUserClientClass"    = "AppleKeyStoreUserClient"
+> ```
+> 且其 user client 由 `keybagd` / `UserEventAgent` / `powerd` / `bluetoothd` 等持有（共 116 个实例）。
+> → **在真 macOS 上，"名为 `AppleKeyStore` 的服务" ≡ `AppleSEPKeyStore`。** 本移植注册同名类，所有 `libaks` 客户端便透明地连上软件 shim。这就是误报的结构性机制，**也是为什么单改属性或加标志都修不了它**。
 
 需要说明的是——**这个设计本身是有正当理由的**：没有 `AppleKeyStore`，`securityd`/`dasd`/`loginwindow` 会在更早的地方硬失败，系统根本进不了桌面。它属于"为了能开机而必须存在的兼容层"，不是恶意伪造。**问题不在于它存在，而在于它没有任何"我不是真 SEP"的带内信号**：上层无法区分"AKS 在、但只实现了 4 个 selector"和"AKS 在、功能完整"。
 
@@ -256,6 +283,11 @@ Authentication failed: ODErrorCredentialsMethodNotSupported   (5100)
 | 其余全部选择器（**含凭据/ownership/密钥生成族**） | **未知 → 默认 unsupported** | ⚠️ **盲区**：dispatch 全文在不可得的 `work/UniXNU` 中 |
 
 > **这张表是本文最重要的盲区声明**：我**不能**断言"keygen selector 不存在"，只能说"在可见的证据里，只有上面 4 项被明确处理过，而 `#97` 收到的正是 unsupported 错误码"。
+>
+> **🔄 SEC-03 更正：此盲区已解除。** 源码取自 `github.com/UniXNU/AppleKeyStoreState`（独立仓库，经 `git submodule update --init` 取回）。
+> 本地 pin `309cf58` 的**完整**已实现集为：`0,4,5,7,9,10,11,12,13,14,17,23,26,27,35,40,55,101,102,160` +（本仓注入的）`31`；
+> **其余一律 `default: break;` → `kAksUnsupported = 0xe00002c7`**（`NativeKeyStoreEvents.cpp:236,280,38`）。
+> 其中 **`case 84`（`aks_fv_owners_exist`，#97 需要的 ownership 查询）确实不存在**。完整清单与上游 `origin/main` 的 18 个提交差异见 `SEC-03-PASSWD-RCA.md` §2.1–§2.2。
 
 ### 4.2 候选失败路径（#97 / #114 方向）
 
@@ -263,7 +295,7 @@ Authentication failed: ODErrorCredentialsMethodNotSupported   (5100)
 |---|---|---|---|---|
 | **H1** | **AKS 凭据/ownership 选择器缺口**：`opendirectoryd` 在"添加系统首个 SEP 凭据"前查询 ownership state → 命中未实现选择器 → 返回 `kAksUnsupported`（`0xe00002c7`） | `Unable to determine ownership state on device: AKS Code: e00002c7` | **E1** | #97 日志里的常量与 `tests/keystore_config_host_test.cpp:20` 的 `unsupported = 0xe00002c7` **逐位相同**；且 `0xe00002c7 == kIOReturnUnsupported`。两个独立观测同向吻合 → 够 E1，**不够 E2**（缺 `file:line` 符号化） |
 | **H2** | **ACM 模拟压制 ShadowHash 回退**（即 C2） | `ACM data was provided, only a SEP credential can be used` + `5100` | **E1** | 见 §3.3 C2。**H1 与 H2 很可能是同一根因的两个出口**：都是"上层因为看到 SEP 迹象而选择了 SEP 专用路径" |
-| **H3** | **`AppleFDEKeyStore` 完全缺失**：SecureToken / 卷 ownership 在真机上走 `AppleFDEKeyStore`（本机取样：真机该类 =1），本仓零实现（F12） | 任何 SecureToken 操作在更早的 `IOServiceGetMatchingService` 阶段就拿不到服务 | **E0** | 纯读代码 + 真机类清单对照推演，**未测量** |
+| **H3** | ~~**`AppleFDEKeyStore` 完全缺失**~~ | — | ❌ **已证伪（SEC-03 §8.3）** | 该 kext **已 prelink**，在场；缺的是它背后的 SEP。#97 的真实缺口是 **AKS selector 84 在本地 pin 中不存在**（见 `SEC-03-PASSWD-RCA.md` §3.1 链 A） |
 | **H4** | **Data 卷无 APFS 加密 → 无 crypto-user → 无 SecureToken 持有者**（F13 + 补丁 0026 首句 + #73 "SHNGDATA is an unencrypted APFS volume"） | `sysadminctl -secureTokenStatus` → `DISABLED`；`diskutil apfs listCryptoUsers` → 空 | **E0** | 事实扎实（F 级），但"因此导致改密码失败"这一步是推演。**注意**：macOS 上无 SecureToken 的用户**本应**仍可改密码，所以 H4 单独不足以解释 #97，它更像是 H1 的**前置条件** |
 | **H5** | **OPDUnlock 金库与账户密码不同步**：金库里存的是**旧密码密文**（`OPDUnlockCore.h:719-748`），改密码成功后金库失效 | 改密码**成功**但之后 PIN 解锁失败 | **E0** | 这是**改密码成功之后**的次生问题，**不解释 #97 的"改密码失败"**。列在此处是为了提醒 SEC-03：修好 #97 之后会立刻暴露这一条 |
 | **H6** | **AuthorizationDB 被改动导致权限拒绝** | `system.preferences.accounts` 被篡改 | **已排除（F）** | 实测 grep：OPDUnlock 只写 `system.login.console` 与 `system.login.screensaver` 两个 right（`OPDUnlockSystem.h:351,494,514-519`；`restore_authdb.sh:129-130`），**完全没有碰**密码修改相关的 right |
@@ -288,7 +320,7 @@ Authentication failed: ODErrorCredentialsMethodNotSupported   (5100)
 
 | ID | 候选 | 可能性 | 说明 |
 |---|---|---|---|
-| **P1** | 与 H1 同源：`SecKeyCreateRandomKey(kSecAttrTokenIDSecureEnclave)` → `securityd` → `aks_ref_key_create` 类选择器 → 未实现 → `kIOReturnUnsupported` → `errSecUnimplemented` | 高 | 与 #97 共享同一结构性根因，只是入口不同 |
+| **P1** | 与 H1 同源：`SecKeyCreateRandomKey(kSecAttrTokenIDSecureEnclave)` → `securityd` → `aks_ref_key_create` 类选择器 → 未实现 → `kIOReturnUnsupported` → `errSecUnimplemented` | ~~高~~ → **🔄 SEC-03 已定论（F），且结论反转** | 上游 **selector 43（`aks_ref_key_*`）已实现**，但 ① **显式拒绝非对称密钥**（`kt != 0` → `0xe00002c7`，只支持 8 个**对称** ref-key 操作），② 在 macOS 上**默认整体关闭**（`refKeyEnabled()` → `false`，boot-arg `aks-refkey`）。→ **P-256 不是"未实现"，是上游"刻意不支持"**，因此 **SEC 线不得通过打开 `aks-refkey` 来"修复"它**（那等于用软件密钥冒充 SEP 密钥，违反 §7.2 红线 2） |
 | **P2** | `CryptoKit.SecureEnclave.isAvailable` 在 Apple Silicon 上**恒为 true**（不做实际探测），因此"系统认为可用"是**预期行为而非 bug**；真正的 bug 只在 keygen 侧 | 高 | 若 D4 证实，则"系统误以为可用"这个说法应被修正为"CryptoKit 在 arm64 Mac 上不做运行时探测" |
 | **P3** | 密钥**生成**成功但**证明/attestation** 失败（`kSecAttrKeyTypeSecureEnclaveAttestation` 需要 SEP 出厂证书链，本平台绝无可能具备） | 中 | 若远程授权要求设备证明，这条**无论如何都无法修复**，只能如实上报不支持 |
 | **P4** | 熵源/corecrypto 路径问题（`CONFIG_XNU_SOURCE_CORECRYPTO14=y`、`CONFIG_XNU_CRYPTO_BOOTSTRAP="source"`，见 `configs/opd2515_macos_defconfig:10,16`） | **低** | 反证：`SecRandomCopyBytes` 在 OPDUnlock 里是正常工作的（`OPDUnlockSystem.h:58-60`，且有宿主测试覆盖），说明 CSPRNG 本身没坏 |
@@ -405,6 +437,8 @@ Authentication failed: ODErrorCredentialsMethodNotSupported   (5100)
 | 管理员授权弹窗（#114，**任务书遗漏项**） | 未实现（有 E1 因果链 + 一步可测的 A/B） | §3.3 C2 |
 | 硬件 SEP / SecureToken / FileVault / Data Protection | 未实现（**且不计划实现** —— 无硬件基础） | §6.4 |
 | 文件级保护等级上报诚实性 | 需修文档（行为不改，但必须披露） | §3.3 C4 |
+| **P-256 / SEP 引用密钥**（🔄 SEC-03 新增） | **永久不支持**（上游刻意拒绝非对称 ref-key）——文案不得写"暂未实现" | §4.4 P1 |
+| **`pins/` 未封存 UniXNU 侧 commit**（🔄 SEC-03 新增，归属阶段 0 S0-1） | 待办 | §2.1 |
 
 ---
 
