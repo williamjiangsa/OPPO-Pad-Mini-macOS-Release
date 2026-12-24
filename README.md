@@ -183,6 +183,18 @@
 | **前后双摄与手电筒** | SC1320CS 13MP + SC820CS 8MP + PM8550 Torch | 已完备 | 零固件内核 RAW10 30 fps 出流 + 原生 macOS 27.3 `CMIOExtension` 前后双摄（QuickTime / WebRTC）+ 4 档调光后置手电筒 |
 | **实验性 / 路线图** | PSCI CL5 / 完整 SS3 深睡 | 演进中 | PSCI CL5 深睡底座已落盘（默认关闭）；完整 SS3 深睡持续推进中，见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
 
+## 系统服务支持状态
+
+| 服务 | 状态 | 说明 |
+|---|:-:|---|
+| Apple ID / iCloud | ✅ | 已实现（见 CHANGELOG v0.5.x） |
+| Spotlight 搜索 | 🟡 | 待实机验证，预期可用 |
+| 文件共享（SMB/NFS） | 🟡 | 待实机验证，预期可用 |
+| 企业 Wi-Fi（802.1X） | ❌ | 未实现，AKM 1/5 当前降级为 PSK |
+| 蓝牙 HID 键鼠 | 🟡 | 仅声明 A2DP/HFP，HID 未验证 |
+| iOS 模拟器（Xcode） | ❌ | cryptexd 当前被 deny-exec 禁用 |
+| 深度睡眠 | ❌ | 无 suspend 路径，息屏仍 1.3-1.6 W |
+
 ---
 
 ## 仓库发布物清单（100% 开源合规）

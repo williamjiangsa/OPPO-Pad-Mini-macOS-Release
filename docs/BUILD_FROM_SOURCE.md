@@ -23,7 +23,7 @@
 | `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与 XNU 补丁（`patches/xnu/`） |
 | `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace` |
 | `tests/` | 宿主机同源 C/C++/Swift/Python 单元测试（Gate C，直接 `#include` 生产源码并以 ASan/UBSan 编译） |
-| `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `ec9c337`）并初始化子模块 |
+| `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `3af1880`）并初始化子模块 |
 | `scripts/extract_vendor_fw.sh` | 100% 只读从本机原厂 Android 提取运行期与构建期专有固件并对照 `.pins` 校验 |
 | `scripts/prepare_runtime_inputs.py` | 一键准备并校验 `runtime/` 3 个负载文件（支持存量用户 3 秒导入，也支持新用户从零生成） |
 | `scripts/build_and_audit.sh` | Fast-Fail Gate C + 增量编译内核与 payload + 打包 `out/opd2515-stage6b.img` + 四重门禁审计 |
@@ -66,12 +66,12 @@ bash scripts/setup_build.sh
 > ```bash
 > git fetch origin && git reset --hard origin/main
 > bash scripts/setup_build.sh
-> git -C work/UniXNU fetch origin && git -C work/UniXNU checkout ec9c337
+> git -C work/UniXNU fetch origin && git -C work/UniXNU checkout 3af1880
 > git -C work/UniXNU submodule sync --recursive && git -C work/UniXNU submodule update --init --recursive
 > ```
 
 `setup_build.sh` 会自动：
-1. 克隆 `https://github.com/GuangYiDing/UniXNU.git`（`opd2515` 分支）到 `work/UniXNU` 并锁定 `ec9c337`（含 `AppleUSBAudio` USB-C 数字音频预链接、DP 双屏与 FDT-less Boot Guard）；
+1. 克隆 `https://github.com/GuangYiDing/UniXNU.git`（`opd2515` 分支）到 `work/UniXNU` 并锁定 `3af1880`（含 `AppleUSBAudio` USB-C 数字音频预链接、DP 双屏与 FDT-less Boot Guard）；
 2. 同步并初始化全部子模块（`DarwinBoot`、`RamBlock`、`ArmSmmu4K`、`XnuPrelink`、`AdrenoMetal` 5 个子模块直接指向 `GuangYiDing/*` 的 `opd2515` 分支，无需手工打补丁）；
 3. 自动检测 Homebrew `llvm` 路径并生成 `work/UniXNU/unixnu.local.toml`，同时暂存 `NativeAdrenoMetal.primelist`。
 
