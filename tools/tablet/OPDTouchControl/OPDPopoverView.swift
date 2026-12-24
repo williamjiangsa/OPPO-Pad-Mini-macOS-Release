@@ -168,6 +168,10 @@ final class OPDTelemetryStore: ObservableObject {
     }
     // On-demand 120Hz frame pacing depth (false = mode 1 light, true = mode 2 full)
     @Published var fbPerfDeep: Bool = false
+    // kern.opd2515.thermal_profile: 0=Balanced, 1=Perf, 2=Legacy. CTLFLAG_ANYBODY RW.
+    @Published var thermalProfile: Int = 0
+    @Published var thermalProfileAvailable: Bool = false
+    @Published var lpmActive: Bool = false
 
     // Optional menu bar compact indicator (default OFF -> 0 Hz polling when windows closed)
     @Published var showMenuBarMetrics: Bool {
@@ -239,6 +243,21 @@ final class OPDTelemetryStore: ObservableObject {
                         self.hallEnable = s.hallEnable
                         changed = true
                     }
+                    let tp = Int(self.bridge.readThermalProfile())
+                    let tpOk = (tp >= 0 && tp <= 2)
+                    if self.thermalProfileAvailable != tpOk {
+                        self.thermalProfileAvailable = tpOk
+                        changed = true
+                    }
+                    if tpOk && self.thermalProfile != tp {
+                        self.thermalProfile = tp
+                        changed = true
+                    }
+                    let lpmOn = self.bridge.readLpm() == 1
+                    if self.lpmActive != lpmOn {
+                        self.lpmActive = lpmOn
+                        changed = true
+                    }
                     if self.popoverVisible || self.mainWindowVisible {
                         self.refreshUsbStatusFromKernel()
                         self.refreshTorchStatusFromKernel()
@@ -276,8 +295,22 @@ final class OPDTelemetryStore: ObservableObject {
             chargeLimitOn = false
         }
         hallEnable = bridge.readHallEnable()
+        let tp = Int(bridge.readThermalProfile())
+        thermalProfileAvailable = (tp >= 0 && tp <= 2)
+        if thermalProfileAvailable {
+            thermalProfile = tp
+        }
+        lpmActive = (bridge.readLpm() == 1)
         refreshUsbStatusFromKernel()
         refreshTorchStatusFromKernel()
+    }
+
+    func setThermalProfile(_ profile: Int) {
+        let clamped = min(max(profile, 0), 2)
+        if bridge.setThermalProfile(Int32(clamped)) {
+            thermalProfile = clamped
+            onControlSwitchesChanged?()
+        }
     }
 
     func refreshTorchStatusFromKernel() {

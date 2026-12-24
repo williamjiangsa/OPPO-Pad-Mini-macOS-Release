@@ -325,6 +325,32 @@ struct OPDPowerSystemSettingsView: View {
 
     var body: some View {
         Form {
+            Section("功耗档位") {
+                Picker("热功耗策略", selection: Binding(
+                    get: { telemetry.thermalProfile },
+                    set: { telemetry.setThermalProfile($0) }
+                )) {
+                    Text("高性能").tag(1)
+                    Text("均衡").tag(0)
+                    Text("低功耗").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .disabled(!telemetry.thermalProfileAvailable)
+                if !telemetry.thermalProfileAvailable {
+                    Text("未检测到 kern.opd2515.thermal_profile。可在串口或终端执行 `sysctl -w kern.opd2515.thermal_profile=0`（0=均衡 / 1=高性能 / 2=低功耗）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if telemetry.lpmActive {
+                    Text("系统低电量模式生效中：当前会立刻套用你选的档位，退出低电量后也会恢复到这一档，不会被进入低电量前的旧档覆盖。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("高性能=Perf，均衡=Balanced，低功耗=Legacy。写入 kern.opd2515.thermal_profile（ANYBODY 可写，无需提权）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("电池健康与限充") {
                 Toggle("启用充电上限滞回保护", isOn: Binding(
                     get: { telemetry.chargeLimitOn },

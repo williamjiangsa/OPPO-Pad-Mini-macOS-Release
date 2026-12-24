@@ -27,10 +27,48 @@ import threading
 
 from kernel_target import ARCH, TRIPLE, check_object
 
-BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
+
+def _load_apple_pins():
+    """Resolve scripts/apple_pins.py from this board script or a parent public repo."""
+    here = Path(__file__).resolve()
+    env = os.environ.get("APPLE_PINS_PY")
+    candidates = []
+    if env:
+        candidates.append(Path(env))
+    for parent in [here.parent, *here.parents]:
+        candidates.append(parent / "scripts" / "apple_pins.py")
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        spec = importlib.util.spec_from_file_location("apple_pins", resolved)
+        if spec is None or spec.loader is None:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("apple_pins", mod)
+        spec.loader.exec_module(mod)
+        return mod.load_apple_pins()
+    raise SystemExit(
+        "OPD2515 driver builder needs scripts/apple_pins.py + pins/apple.lock.toml "
+        "(set APPLE_PINS_PY / APPLE_LOCK_TOML)"
+    )
+
+
+_APPLE_PINS = _load_apple_pins()
+PINNED_BUILD = _APPLE_PINS.build
+PINNED_VERSION = _APPLE_PINS.version
+BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or PINNED_BUILD
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
-if ARCH != 'arm64e' or not MACOS or BUILD != '26C5035r':
-    raise SystemExit(f'OPD2515 driver builder targets arm64e macOS 27.3 (26C5035r), got {ARCH} macos={MACOS} build={BUILD}')
+if ARCH != 'arm64e' or not MACOS or BUILD != PINNED_BUILD:
+    raise SystemExit(
+        f'OPD2515 driver builder targets arm64e macOS {PINNED_VERSION} ({PINNED_BUILD}), '
+        f'got {ARCH} macos={MACOS} build={BUILD}'
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
 KITS = ROOT / 'kits/opd2515'
@@ -2001,11 +2039,11 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      BOARD_OUT / 'NativeKeyStoreEvents.o', keyevents_late])
 
-# 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
-# discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
-require(BASE == 272 and abi['kernelcache_sha256'] ==
-        'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
-        'Backlight requires the reviewed 26C5035r kernel collection')
+# Pinned AppleARMPlatform (pins/apple.lock.toml [ipsw.kernelcache].sha256).
+# The first 272 entries have the same IOService discriminators as the display
+# fixture. Entry 272 is handlePCCUpdate(int,int).
+require(BASE == 272 and abi['kernelcache_sha256'] == _APPLE_PINS.kernelcache_sha256,
+        f'Backlight requires the reviewed {PINNED_BUILD} kernel collection')
 bl_obj = BOARD_OUT / 'Opd2515Backlight.o'
 compile_cpp(KITS / 'Opd2515Backlight.cpp', bl_obj,
             ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)

@@ -24,6 +24,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSArray<OPDSubsysKv *> *kv;
 @end
 
+@interface OPDCpuOppDomain : NSObject
+@property (nonatomic, assign) uint32_t domain;        // 0=Perf cluster, 1=Prime cluster
+@property (nonatomic, assign) uint8_t curLevelIdx;    // 0xFF if unknown
+@property (nonatomic, copy) NSArray<NSNumber *> *levelsKhz;
+@property (nonatomic, copy) NSArray<NSNumber *> *residencyMs;
+@end
+
 @interface OPDCoreTelemetrySample : NSObject
 @property (nonatomic, assign) BOOL kernelAvailable;
 @property (nonatomic, assign) uint64_t uptimeMs;
@@ -100,6 +107,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) uint32_t subsysFaultMask;
 @property (nonatomic, copy) NSArray<NSNumber *> *smmuCbFsr; // 7 values (CB0,3,7,8,9,78,79)
 
+// CPU OPP residency histogram (ABI v2 prefix; empty / unavailable on v1 kernels)
+@property (nonatomic, assign) BOOL cpuOppHistAvailable;
+@property (nonatomic, copy) NSArray<OPDCpuOppDomain *> *cpuOpp;
+
 // Userspace-derived metrics
 @property (nonatomic, copy) NSArray<NSNumber *> *cpuCoreUsage; // 0.0..1.0 per core
 @property (nonatomic, assign) double cpuTotalUsage;            // 0.0..1.0
@@ -147,6 +158,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)setHallEnable:(BOOL)enable;
 - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
 - (BOOL)setFbPerfMode:(int32_t)mode;
+- (int32_t)readThermalProfile;        // -1 unavailable, 0=Balanced, 1=Perf, 2=Legacy
+- (BOOL)setThermalProfile:(int32_t)profile;
+- (int32_t)readLpm;                   // -1 unavailable, 0=off, 1=macOS Low Power Mode latched (RO for this app)
 - (int32_t)readUsbOtgMode;            // -1 unavailable, 0=off, 1=USB 2.0, 2=USB 3.x exp
 - (BOOL)setUsbOtgMode:(int32_t)mode;
 - (int32_t)readUsbIdleTimeoutSec;     // -1 unavailable, 0=off, 30..3600

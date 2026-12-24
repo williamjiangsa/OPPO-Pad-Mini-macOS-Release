@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Single source of truth for the pinned Apple macOS restore used by OPD2515.
+#
+# This file is independent of any future 26C62 (or later) migration: the next
+# IPSW bump should edit THIS file first, then grep the documented redundancies.
+# Do NOT invent a dyld-cache text_fixups relocator from these pins.
+#
+# =============================================================================
+# Wired this round (Python loader: scripts/apple_pins.py)
+# =============================================================================
+#   scripts/build_shngroot.py
+#     DEFAULT_IPSW_URL / TARGET_PROFILE / PINNED_WINDOWS  (was :58-104)
+#     --cache-dir / default --out / fallback report name
+#   board/opd2515/scripts/build-opd2515-drivers.py
+#     UNIXNU_IPSW_BUILD fallback + BUILD == pin check  (was :30-33)
+#
+# =============================================================================
+# Still redundant — migration MUST sync these; this change-set cannot wire them
+# =============================================================================
+#   board/opd2515/board.toml:20   os_profile
+#     UniXNU (and tests/test_unixnu_kernel_patches.py) parse board.toml directly.
+#     Consumer is NOT scripts/apple_pins.py. Value kept in board.toml.
+#   board/opd2515/board.toml:263-264  chip_id = "6050"  (comment cites macos-27.3-26C5035r)
+#     UniXNU ADT payload parser consumes the string form. Keep in board.toml.
+#   board/opd2515/board.toml:350  [package.defconfig] key "macos-27.3-26C5035r"
+#     UniXNU package map; keep in board.toml.
+#   tools/tablet/OPDUpdater/OPDUpdaterCore.swift:28-32
+#     pinned26C5035rRootContentSha256 / pinnedOfficial26C5035rVrootSha256
+#     tools/tablet/OPDUpdater/build_and_install.sh is a plain `swiftc` of the
+#     three .swift sources — NO codegen. Do not invent a new build step.
+#   scripts/ota_local_build.py:54-59
+#     DEFAULT_IPSW_URL + DEFAULT_KERNELCACHE_PIN  (not in this change-set)
+#   scripts/prepare_runtime_inputs.py:49-87
+#     DEFAULT_IPSW_URL + PINNED_ROOT_WINDOWS + PINNED_IPSW_TRUSTCACHES
+#   scripts/setup_build.sh, scripts/preflight_audit.py BUILD_DIR, tests/*
+#     path fragments macos-27.3-26C5035r / 26C5035r  (~232 hits / 45 files)
+#
+# Self-check: python3 scripts/apple_pins.py --verify-pins
+# asserts every parsed value against the frozen 26C5035r literals.
+
+[macos]
+# scripts/build_shngroot.py TARGET_PROFILE["build"]  (was :67)
+# board/opd2515/scripts/build-opd2515-drivers.py BUILD fallback  (was :30)
+build = "26C5035r"
+# scripts/build_shngroot.py TARGET_PROFILE["version"]  (was :66)
+version = "27.3"
+# scripts/build_shngroot.py TARGET_PROFILE["product"]  (was :65)
+product = "Mac17,11"
+# scripts/build_shngroot.py TARGET_PROFILE["device_class"]  (was :68)
+device_class = "k114cap"
+# scripts/build_shngroot.py TARGET_PROFILE["chip_id"]  (was :69, int 0x6050)
+chip_id = 0x6050
+# board/opd2515/board.toml:264  chip_id = "6050"  — REDUNDANT, UniXNU ADT string
+chip_id_hex = "6050"
+# scripts/build_shngroot.py TARGET_PROFILE["board_id"]  (was :70)
+board_id = 4
+# board/opd2515/board.toml:20  os_profile — REDUNDANT, UniXNU parses board.toml
+# board/opd2515/board.toml:350  [package.defconfig] key — REDUNDANT
+os_profile = "macos-27.3-26C5035r"
+
+[ipsw]
+# scripts/build_shngroot.py DEFAULT_IPSW_URL  (was :58-62)
+# REDUNDANT (not wired): scripts/ota_local_build.py:54-58
+# REDUNDANT (not wired): scripts/prepare_runtime_inputs.py:49-52
+url = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+filename = "UniversalMac_27.3_26C5035r_Restore.ipsw"
+
+[ipsw.kernelcache]
+# board/opd2515/scripts/build-opd2515-drivers.py Backlight ABI require (was :2044-2046)
+# REDUNDANT (not wired): scripts/ota_local_build.py:59 DEFAULT_KERNELCACHE_PIN
+sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
+
+[paths]
+# scripts/build_shngroot.py --cache-dir default  (was :1525)
+shngroot_cache_dir = ".shngroot-cache/26C5035r"
+# scripts/build_shngroot.py default --out  (was :1550)
+shngroot_out = "shngroot-opd2515-26C5035r.img"
+# scripts/build_shngroot.py fallback report name  (was :1645)
+shngroot_report = "shngroot-opd2515-26C5035r.json"
+# REDUNDANT (not wired): scripts/ota_local_build.py / prepare_runtime_inputs.py RUNTIME_REL
+unixnu_os_out = "out/opd2515/macos-27.3-26C5035r"
+
+# Exact verified-root window pins from releases/opd2515-macos-27.3-boot.img
+# (::/EFI/UniXNU/Payloads/kernel.macho.vroot). scripts/build_shngroot.py PINNED_WINDOWS
+# (was :76-104). REDUNDANT copy: scripts/prepare_runtime_inputs.py PINNED_ROOT_WINDOWS :55-80.
+
+[[windows]]
+name = "OS"
+component = "OS"
+volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+image_bytes = 14493417472
+blocks = 3538432
+image_sha256 = "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70"
+table_sha256 = "f10b77a0b2f0475c296a66c69ec3c1d26598dbca3e6b09751a0b1cc31af533b0"
+
+[[windows]]
+name = "SystemOS"
+component = "Cryptex1,SystemOS"
+volume_uuid = "6678E466-2F88-4C56-9408-DC7361BAA0BA"
+image_bytes = 2917138432
+blocks = 712192
+image_sha256 = "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3"
+table_sha256 = "48402d8eccea26cd5e226830f97a08fe3c1d8d2265bdd38977c39b761a79d608"
+
+[[windows]]
+name = "App"
+component = "Cryptex1,AppOS"
+volume_uuid = "F2AEA010-C8EB-4AF8-92A9-4B90781CD668"
+image_bytes = 54525952
+blocks = 13312
+image_sha256 = "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"
+table_sha256 = "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62"
+
+# IPSW trustcache payload SHA-256s (OS static, Cryptex1,SystemOS, Cryptex1,AppOS).
+# REDUNDANT (not wired): scripts/prepare_runtime_inputs.py:83-87 PINNED_IPSW_TRUSTCACHES
+
+[[ipsw.trustcaches]]
+name = "OS"
+sha256 = "05cc954fe7395ce37d838574f245403bdecd3ff345cdcbb1d7524984ce338f55"
+
+[[ipsw.trustcaches]]
+name = "Cryptex1,SystemOS"
+sha256 = "28053cd170ead6c723f1d9e27ea8a0a5f94af91f19b961319751cfd8aa7b3eb3"
+
+[[ipsw.trustcaches]]
+name = "Cryptex1,AppOS"
+sha256 = "1db4326f40b9e7a81d58da167bfc448a2f22479854beab0132ee18dd2e004c58"
+
+[vroot]
+# tools/tablet/OPDUpdater/OPDUpdaterCore.swift:29  pinned26C5035rRootContentSha256
+# Canonical VROOTC01 content digest. REDUNDANT in Swift (no OPDUpdater codegen).
+content_sha256 = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
+# tools/tablet/OPDUpdater/OPDUpdaterCore.swift:32  pinnedOfficial26C5035rVrootSha256
+# Known maintainer-signed VROOTB01 bundle from legacy v0.5.0/v0.5.1 manifests.
+official_bundle_sha256 = "51a95d311f3d4174cb2aed739a45c3eb466b995d8d89a98d4fe26f65f3f1d620"

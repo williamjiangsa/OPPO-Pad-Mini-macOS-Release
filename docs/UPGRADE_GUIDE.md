@@ -75,9 +75,9 @@ git fetch origin && git reset --hard origin/main
 # 2. 校验仓库内纯开源 EFI 与随行套件 SHA-256
 (cd releases && shasum -a 256 -c SHA256SUMS.txt)
 
-# 3. 初始化/同步 UniXNU Fork 至最新锁定提交 (ec9c337)
+# 3. 初始化/同步 UniXNU Fork 至最新锁定提交 (3af1880)
 bash scripts/setup_build.sh
-git -C work/UniXNU fetch origin && git -C work/UniXNU checkout ec9c337
+git -C work/UniXNU fetch origin && git -C work/UniXNU checkout 3af1880
 git -C work/UniXNU submodule sync --recursive && git -C work/UniXNU submodule update --init --recursive
 
 # 4. 确保 python3 >= 3.11 且 llvm 在 PATH 中，拉取/刷新配置
@@ -377,3 +377,15 @@ system_profiler SPDisplaysDataType SPAudioDataType | head -n 60
   '
   ```
   全程不动 `userdata`、`SHNGROOT` 与 `SHNGDATA`，1 分钟完整复原！
+
+---
+
+## 升级后一次性操作：禁用 mobileactivationd
+
+从本版本起内核 deny-exec 列表不再拦截 cryptexd（用于 Xcode iOS 模拟器 runtime 挂载），mobileactivationd 改由 launchd 层禁用。新安装用户由数据种子自动完成；已装机用户升级后需在 macOS 终端执行一次：
+
+```bash
+sudo bash tools/tablet/disable-mobileactivationd.sh
+```
+
+脚本幂等，可重复执行；完成后建议重启一次。
