@@ -217,6 +217,24 @@ OPD2515_UNIXNU_DIR="$UNIXNU_CLONE" python3 tests/test_pipe2_abi.py  ->  Ran 10 t
 
 ---
 
+## 9. 门禁复跑结果（钉扎提升后，本地，权威）
+
+本轮收尾命令与实测结果（substantive 本地提交 = `bad6376`，`DEV-01: pipe2 修复钉扎提升 3af1880→15ed6ae + 回归用例`；本结果说明随第二笔本地提交入库，均**未 push**）：
+
+| 门禁 | 命令 | 结果 |
+|------|------|------|
+| 回归用例（无 checkout）| `python3 tests/test_pipe2_abi.py` | **OK, Ran 10, skipped=1**（仅 L2 需 checkout；L3 active-pin 已硬绿）|
+| 回归用例（带 clone）| `OPD2515_UNIXNU_DIR="$UNIXNU_CLONE" python3 tests/test_pipe2_abi.py` | **OK, Ran 10, skipped=0**（三层全绿）|
+| Apple 钉扎 | `python3 scripts/apple_pins.py --verify-pins` | **PASS**（19 pin 字段匹配冻结 26C5035r）|
+| Gate C | `python3 scripts/preflight_audit.py --public --gate-c-only --no-cache` | **ALL GREEN（76 passed, 1 skipped）**；含 `test_unixnu_kernel_patches` PASS，本次钉扎改动未破坏任何主机测试 |
+| PR 卫生 | `python3 scripts/check_pr_hygiene.py --base origin/main --head HEAD` | **PASSED（0 errors, 12 warnings）** |
+
+**hygiene 12 条 WARN 归因**：全部落在他人合并进本分支的高风险路径（`.github/workflows/installer-image.yml`、`AGENTS.md`、`board/opd2515/board.toml`、`releases/*`、`scripts/preflight_audit.py`）与「单 PR 跨 8 硬件子系统」广度告警——系多工人分支合并所致，**与 DEV-01 四处改动无关，0 error**。本用例头部 `pr-hygiene: allow` 使「新增 host test 未登记 Gate C」不判 error（合规豁免，非绕过）。
+
+**Fail-before-Fix 方向确认（未写反）**：钉扎提升前 L3 active-pin 用例 `SKIP`（拒绝为 buggy `3af1880` 放行）→ 提升后 `PASS`（`15ed6ae`）；L1 模型 `legacy` 复现泄漏＝RED、`fixed` 零泄漏＝GREEN。用例只在修复到位后才转绿，方向正确。
+
+---
+
 ## 附：本任务涉及的关键哈希 / 标识（可复核）
 
 | 项 | 值 |
