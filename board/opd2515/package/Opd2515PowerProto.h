@@ -1791,32 +1791,42 @@ constexpr uint32_t kQosMaskFg = 0x04u; // non-IDLE/non-BG/non-UT running on anot
 
 struct BgCapConfig {
     uint32_t capKhz         = 1805000u; // ~1.80 GHz on Perf cluster (~47.5% of Prime 3.80 GHz)
-    uint8_t  enterTicks     = 2u;       // 24 ms consecutive pure-BG before capping
-    uint8_t  idleExitTicks  = 2u;       // 24 ms idle decay to clear cap
+    uint8_t  enterTicks     = 2u;       // wall-time: enterTicks * kCpuGovTickMs (24 ms)
+    uint8_t  idleExitTicks  = 2u;       // wall-time: idleExitTicks * kCpuGovTickMs (24 ms)
     bool     includeUtility = false;    // default: cap pure BACKGROUND only; leave UTILITY uncapped
 };
 
 struct BgCapState {
     bool     active;
-    uint8_t  enterStreak;
+    uint8_t  enterStreak;  // 12 ms-equivalent units (host tests / serial)
     uint8_t  idleStreak;
     uint32_t capTicks;
+    uint32_t enterMsAcc;   // consecutive pure-BG milliseconds
+    uint32_t idleMsAcc;    // consecutive idle milliseconds while capped
 
     void init() {
         active      = false;
         enterStreak = 0u;
         idleStreak  = 0u;
         capTicks    = 0u;
+        enterMsAcc  = 0u;
+        idleMsAcc   = 0u;
     }
 };
 
 // Returns capKhz (> 0) when Perf cluster should be capped for pure BG work, or 0 for uncapped.
+// dtMs is the wall time since the previous call. Host tests omit it; each call is one
+// 12 ms governor tick (enterTicks=2 -> 24 ms), so existing vectors stay valid.
 inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
-                          uint32_t qosMask, bool enabled, bool uiActive) {
+                          uint32_t qosMask, bool enabled, bool uiActive,
+                          uint32_t dtMs = kCpuGovTickMs) {
+    const uint32_t step = (dtMs > 0u) ? dtMs : kCpuGovTickMs;
     if (!enabled || uiActive || cfg.capKhz == 0u) {
         st.active      = false;
         st.enterStreak = 0u;
         st.idleStreak  = 0u;
+        st.enterMsAcc  = 0u;
+        st.idleMsAcc   = 0u;
         return 0u;
     }
     const bool hasFg = (qosMask & kQosMaskFg) != 0u;
@@ -1828,26 +1838,37 @@ inline uint32_t bgCapStep(const BgCapConfig &cfg, BgCapState &st,
         st.active      = false;
         st.enterStreak = 0u;
         st.idleStreak  = 0u;
+        st.enterMsAcc  = 0u;
+        st.idleMsAcc   = 0u;
         return 0u;
     }
     const bool bgEligible = hasBg || (cfg.includeUtility && hasUt);
     if (bgEligible) {
         st.idleStreak = 0u;
+        st.idleMsAcc  = 0u;
         if (!st.active) {
-            const uint8_t req = (cfg.enterTicks > 0u) ? cfg.enterTicks : 1u;
-            if (++st.enterStreak >= req) {
+            const uint32_t need = ((cfg.enterTicks > 0u) ? cfg.enterTicks : 1u) * kCpuGovTickMs;
+            st.enterMsAcc += step;
+            uint32_t units = st.enterMsAcc / kCpuGovTickMs;
+            st.enterStreak = static_cast<uint8_t>(units > 255u ? 255u : units);
+            if (st.enterMsAcc >= need) {
                 st.active = true;
-                st.enterStreak = req;
+                st.enterStreak = (cfg.enterTicks > 0u) ? cfg.enterTicks : 1u;
             }
         }
     } else {
-        // Cluster completely idle (qosMask == 0): decay cleanly after idleExitTicks
+        // Cluster completely idle (qosMask == 0): decay cleanly after idleExitTicks * 12 ms
         st.enterStreak = 0u;
+        st.enterMsAcc  = 0u;
         if (st.active) {
-            const uint8_t req = (cfg.idleExitTicks > 0u) ? cfg.idleExitTicks : 1u;
-            if (++st.idleStreak >= req) {
+            const uint32_t need = ((cfg.idleExitTicks > 0u) ? cfg.idleExitTicks : 1u) * kCpuGovTickMs;
+            st.idleMsAcc += step;
+            uint32_t units = st.idleMsAcc / kCpuGovTickMs;
+            st.idleStreak = static_cast<uint8_t>(units > 255u ? 255u : units);
+            if (st.idleMsAcc >= need) {
                 st.active     = false;
                 st.idleStreak = 0u;
+                st.idleMsAcc  = 0u;
             }
         }
     }

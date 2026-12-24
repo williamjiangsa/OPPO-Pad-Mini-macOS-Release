@@ -107,6 +107,40 @@ inline void lpmCommitWrite(LpmKernelState *st, const LpmKernelDecision &d) {
 }
 
 // ---------------------------------------------------------------------------
+// Manual kern.opd2515.thermal_profile write while LPM is latched
+// ---------------------------------------------------------------------------
+// thermal_profile applies immediately (existing ABI, 0=Balanced / 1=Perf /
+// 2=Legacy). If macOS Low Power Mode currently holds lpm=1, the 1->0 restore
+// MUST NOT roll back this explicit user choice — otherwise exiting Low Power
+// Mode would silently revive the pre-LPM snapshot and swallow the tap.
+//
+// While lpm=1 we therefore overwrite savedUserProfile with the requested
+// value (and mark savedValid). We do NOT clear lpmOn: the LaunchDaemon still
+// owns the LPM latch; we only retarget what lpm=0 will restore.
+// While lpm=0 this is a no-op: the next 0->1 edge snapshots currentProfile.
+struct LpmUserProfileDecision {
+    uint32_t updateSaved;       // 1 = rewrite savedUserProfile
+    uint32_t savedUserProfile;
+};
+
+inline LpmUserProfileDecision lpmEvaluateUserProfileWrite(const LpmKernelState &st,
+                                                          uint32_t requestedProfile) {
+    LpmUserProfileDecision d = {};
+    const uint32_t p = lpmClampProfile(requestedProfile);
+    if (st.lpmOn == static_cast<uint32_t>(kLpmOn)) {
+        d.updateSaved       = 1u;
+        d.savedUserProfile  = p;
+    }
+    return d;
+}
+
+inline void lpmCommitUserProfileWrite(LpmKernelState *st, const LpmUserProfileDecision &d) {
+    if (st == nullptr || d.updateSaved == 0u) return;
+    st->savedUserProfile = d.savedUserProfile;
+    st->savedValid       = 1u;
+}
+
+// ---------------------------------------------------------------------------
 // Userland notification debounce (edge coalesce, zero timers)
 // ---------------------------------------------------------------------------
 struct LpmDebounceState {

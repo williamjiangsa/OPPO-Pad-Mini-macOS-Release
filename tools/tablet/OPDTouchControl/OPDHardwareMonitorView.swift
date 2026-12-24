@@ -146,6 +146,22 @@ struct OPDHardwareMonitorView: View {
             VStack(alignment: .leading, spacing: 10) {
                 cardHeader("CPU & PSCI 能效", icon: "cpu", trailing: s.freqGovOn ? "DVFS ON · 压级 \(s.thermalPressure)" : "DVFS OFF")
 
+                Picker("功耗档位", selection: Binding(
+                    get: { telemetry.thermalProfile },
+                    set: { telemetry.setThermalProfile($0) }
+                )) {
+                    Text("高性能").tag(1)
+                    Text("均衡").tag(0)
+                    Text("低功耗").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .disabled(!telemetry.thermalProfileAvailable)
+                if telemetry.lpmActive {
+                    Text("低电量模式已闩锁：退出后将恢复此档")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 let cores = s.cpuCoreUsage.map(\.doubleValue)
                 let count = max(min(cores.count, 8), 8)
                 HStack(alignment: .bottom, spacing: 6) {
@@ -203,6 +219,8 @@ struct OPDHardwareMonitorView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 }
+
+                cpuOppResidencyList
 
                 // Battery Power Mini Area Chart
                 if history.count >= 2 {
@@ -603,6 +621,50 @@ struct OPDHardwareMonitorView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
+    }
+
+    @ViewBuilder
+    private var cpuOppResidencyList: some View {
+        if s.cpuOppHistAvailable, !s.cpuOpp.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("CPU OPP 驻留")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(s.cpuOpp.enumerated()), id: \.offset) { _, dom in
+                    let name = dom.domain == 0 ? "Perf" : (dom.domain == 1 ? "Prime" : "CPU\(dom.domain)")
+                    let cur = Int(dom.curLevelIdx)
+                    Text("\(name) · 当前档 \(cur == 0xFF ? "--" : "\(cur)")")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                    let n = min(dom.levelsKhz.count, dom.residencyMs.count)
+                    ForEach(0..<n, id: \.self) { i in
+                        let khz = dom.levelsKhz[i].uint32Value
+                        let ms = dom.residencyMs[i].uint64Value
+                        if khz > 0 {
+                            HStack {
+                                Text(i == cur ? "▸" : " ")
+                                    .frame(width: 10)
+                                Text("\(khz) kHz")
+                                Spacer()
+                                Text(fmtResidencyMs(ms))
+                            }
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(i == cur ? Color.primary : Color.secondary)
+                        }
+                    }
+                }
+            }
+        } else if s.kernelAvailable {
+            Text("CPU OPP 驻留：当前内核为 telemetry v1 前缀，无每档直方图")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func fmtResidencyMs(_ ms: UInt64) -> String {
+        if ms >= 3_600_000 { return String(format: "%.1fh", Double(ms) / 3_600_000.0) }
+        if ms >= 60_000 { return String(format: "%.1fm", Double(ms) / 60_000.0) }
+        if ms >= 1_000 { return String(format: "%.1fs", Double(ms) / 1_000.0) }
+        return "\(ms)ms"
     }
 
     private func legendDot(_ color: Color, _ label: String) -> some View {

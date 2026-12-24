@@ -376,6 +376,65 @@ class StreamCollector:
 # Serial & SSH checkpoints + Flight Recorder
 # ---------------------------------------------------------------------------
 
+AGX_MEM_BASE_MAX_MB = 64  # T7.1 (f): max own+imp END-footprint drift between two runs' same checkpoint for a strict diff
+
+
+def parse_agx_mem(text: str) -> dict[str, Any]:
+    """Parse a `gpu agx` serial dump into GPU wired-memory totals (T7.1).
+
+    Reads the END line (`clients= busy= own_total=MB imp_total=MB leak=MB/N`, the leak being the
+    deliberately kept wiring of the GPU-hang / icegpu_tlbkeep paths) and sums the per-client
+    `bos=%u/%u own=%lluMB imp=%lluMB views=%u largest=%lluKB` columns. Returns {} on missing or
+    unparseable output; `has_totals` / `has_leak` mark which END columns this build emits
+    (pre-T7.1 kernels carry neither, so the strict gate skips them instead of reading 0).
+    """
+    out: dict[str, Any] = {
+        "rows": 0, "bos": 0, "cap": 0, "views": 0,
+        "own_mb": 0, "imp_mb": 0, "largest_kb": 0,
+        "has_totals": False, "has_leak": False,
+    }
+    if not text or "[agx]" not in text:
+        return {}
+    for ln in text.splitlines():
+        ln = ln.strip()
+        m_end = re.search(r"\[agx\] END clients=(\d+) busy=(\d+)", ln)
+        if m_end:
+            out["clients"] = int(m_end.group(1))
+            out["busy"] = int(m_end.group(2))
+            m_own = re.search(r"\bown_total=(\d+)MB", ln)
+            m_imp = re.search(r"\bimp_total=(\d+)MB", ln)
+            m_leak = re.search(r"\bleak=(\d+)MB/(\d+)", ln)
+            out["has_totals"] = bool(m_own and m_imp)
+            out["has_leak"] = bool(m_leak)
+            if m_own:
+                out["own_total_mb"] = int(m_own.group(1))
+            if m_imp:
+                out["imp_total_mb"] = int(m_imp.group(1))
+            if m_leak:
+                out["leak_mb"] = int(m_leak.group(1))
+                out["leak_bos"] = int(m_leak.group(2))
+            continue
+        if "[agx] no clients" in ln:
+            out["clients"] = 0
+            out["busy"] = 0
+            continue
+        m_row = re.search(
+            r"\[agx\] \S+\(\d+\):.*?\bbos=(\d+)/(\d+) own=(\d+)MB imp=(\d+)MB views=(\d+)(?: largest=(\d+)KB)?",
+            ln,
+        )
+        if m_row:
+            out["rows"] += 1
+            out["bos"] += int(m_row.group(1))
+            out["cap"] += int(m_row.group(2))
+            out["own_mb"] += int(m_row.group(3))
+            out["imp_mb"] += int(m_row.group(4))
+            out["views"] += int(m_row.group(5))
+            if m_row.group(6) is not None:
+                out["largest_kb"] = max(int(out["largest_kb"]), int(m_row.group(6)))
+    if out.get("clients") is None and out["rows"] == 0:
+        return {}
+    return out
+
 
 class HarnessContext:
     def __init__(
@@ -474,6 +533,7 @@ class HarnessContext:
         snap["gpu_ifpc"] = parse_gpu_ifpc_status(self.serial("gpu ifpc status", r"\[gpu\] ifpc ", timeout=5.0))
         snap["gpu_idle_util"] = parse_gpu_idle_util(self.serial("gpu idle_util", r"\[gpu\] idle_util=", timeout=5.0))
         snap["agx_rtnc"] = parse_agx_rtnc(self.serial("gpu rtnc status", r"\[agx\] rtnc=", timeout=5.0))
+        snap["agx_mem"] = parse_agx_mem(self.serial("gpu agx", r"\[agx\] END", timeout=10.0))
         snap["fb_idle_fps"] = parse_fb_idle_fps(self.serial("fb idle_fps", r"\[fb\] idle_fps=", timeout=5.0))
         snap["ddr"] = parse_ddr_status(self.serial("ddr status", r"\[ddr\]", timeout=5.0))
         snap["wifi"] = parse_wifi_status(self.serial("s6 wifi status", r"\[wifi\] diag:", timeout=8.0))
@@ -862,6 +922,8 @@ def _compute_invariants(
         "gpu_ifpc_end": k_after.get("gpu_ifpc") or {},
         "gpu_idle_util_start": k_before.get("gpu_idle_util"),
         "agx_rtnc_start": k_before.get("agx_rtnc"),
+        "agx_mem_start": k_before.get("agx_mem") or {},
+        "agx_mem_end": k_after.get("agx_mem") or {},
         "fb_idle_fps_start": k_before.get("fb_idle_fps"),
         "wifi_delta": wifi_delta,
     }
@@ -1301,6 +1363,63 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _agx_mem_gate(base: dict[str, Any], curr: dict[str, Any], d: dict[str, Any]) -> None:
+    """T7.1 (f): feed the `[agx]` END wired-memory totals into the strict diff gate (diff_runs stays lib-side).
+
+    Only runs whose checkpoints carry END totals (T7.1 kernel + serial capture) are gated; rules:
+    - ERROR: `own_total + imp_total` differs base-vs-curr by > AGX_MEM_BASE_MAX_MB at the start or end
+      checkpoint: the GPU wiring baseline itself moved, metric deltas cannot be attributed;
+    - ERROR: within one run the deliberate-leak total (GPU hang / icegpu_tlbkeep kept wiring) grew
+      across the window: pages leaked mid-run, the memory state is not steady;
+    - WARN: leak already nonzero at the start: the END own/imp totals under-count the GPU's real wiring.
+    """
+
+    def ends(rep: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        inv = (rep.get("meta") or {}).get("invariants") or {}
+        return inv.get("agx_mem_start") or {}, inv.get("agx_mem_end") or {}
+
+    def footprint(x: dict[str, Any]) -> int:
+        return int(x.get("own_total_mb") or 0) + int(x.get("imp_total_mb") or 0)
+
+    bs, be = ends(base)
+    cs, ce = ends(curr)
+    if not (bs.get("has_totals") and cs.get("has_totals")):
+        return
+    n0 = len(d["warnings"])
+    for label, b_x, c_x in (("起点", bs, cs), ("终点", be, ce)):
+        if not (b_x.get("has_totals") and c_x.get("has_totals")):
+            continue
+        fb, fc = footprint(b_x), footprint(c_x)
+        if abs(fb - fc) > AGX_MEM_BASE_MAX_MB:
+            d["warnings"].append({
+                "code": "AGX_MEM_FOOTPRINT_MISMATCH", "severity": "ERROR", "key": "agx_mem",
+                "message": (
+                    f"两次运行的 GPU wired 内存基线（[agx] END own_total+imp_total, {label} checkpoint）相差 "
+                    f">{AGX_MEM_BASE_MAX_MB} MB: Baseline={fb} MB vs Current={fc} MB（显存口径未对齐，不可直接归因对比）"
+                ),
+            })
+    for run_label, s_x, e_x in (("Baseline", bs, be), ("Current", cs, ce)):
+        if s_x.get("has_leak") and e_x.get("has_leak") and int(e_x.get("leak_mb") or 0) > int(s_x.get("leak_mb") or 0):
+            d["warnings"].append({
+                "code": "AGX_MEM_LEAK_GROWTH", "severity": "ERROR", "key": "agx_mem",
+                "message": (
+                    f"{run_label} 运行窗口内 GPU 故意泄漏的 wired 内存增长: leak {s_x.get('leak_mb')} MB/"
+                    f"{s_x.get('leak_bos')} BO → {e_x.get('leak_mb')} MB/{e_x.get('leak_bos')} BO "
+                    "(fence never came / TLB 未清页，内存态未稳定，不可用于 A/B 对比)"
+                ),
+            })
+        elif int(s_x.get("leak_mb") or 0) > 0:
+            d["warnings"].append({
+                "code": "AGX_MEM_LEAK_PRESENT", "severity": "WARN", "key": "agx_mem",
+                "message": (
+                    f"{run_label} 窗口开始前已有 {s_x.get('leak_mb')} MB/{s_x.get('leak_bos')} BO 的 GPU 泄漏 wiring "
+                    "(不计入 END own/imp 总量，实际显存占用更高)"
+                ),
+            })
+    if any(w["severity"] == "ERROR" for w in d["warnings"][n0:]):
+        d["comparable"] = False
+
+
 def cmd_diff(args: argparse.Namespace) -> int:
     bp = Path(args.baseline)
     cp = Path(args.current)
@@ -1311,6 +1430,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
     base = json.loads(bp.read_text(encoding="utf-8"))
     curr = json.loads(cp.read_text(encoding="utf-8"))
     d = diff_runs(base, curr)
+    _agx_mem_gate(base, curr, d)
     md = render_diff_md(d)
     if args.out:
         out_p = Path(args.out)
