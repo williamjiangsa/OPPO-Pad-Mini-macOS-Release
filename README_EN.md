@@ -185,6 +185,20 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 
 ---
 
+## System Services Support Status
+
+| Service | Status | Notes |
+|---|:-:|---|
+| Apple ID / iCloud | ✅ | Shipped (see CHANGELOG v0.5.x) |
+| Spotlight search | 🟡 | Pending on-device verification; expected to work |
+| File sharing (SMB/NFS) | 🟡 | Pending on-device verification; expected to work |
+| Enterprise Wi-Fi (802.1X) | ❌ | Not implemented; AKM 1/5 currently downgraded to PSK |
+| Bluetooth HID keyboard/mouse | 🟡 | A2DP/HFP declared only; HID not verified |
+| iOS Simulator (Xcode) | 🟡 | cryptexd unblocked; pending on-device verification; may still be blocked under union disk layout (see FEATURE-GAP-MATRIX T3/T8) |
+| Deep sleep | ❌ | No suspend path; display-off still 1.3–1.6 W |
+
+---
+
 ## Release Artifacts (100% Open-Source Compliant)
 
 > **License & Binary Distribution Policy**: This repository and its GitHub Releases do **not** distribute prebuilt `boot.img.zst`, `kernel.macho`, `.opdpkg`, `.trustcache`, `.gpuaddon`, APFS `Data` seeds (`*.dbr`), Qualcomm/OPPO proprietary firmware (`gen80900_*`, `bdwlan.elf`, `regdb.bin`, `vpu40_1v.mbn`, `sensors_registry.bin`), or Apple `26C5035r` IPSW binaries. Follow **[docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md)** to build `out/opd2515-stage6b.img` locally from source using firmware extracted from your own device and Apple software obtained directly from Apple.
